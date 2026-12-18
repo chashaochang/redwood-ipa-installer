@@ -6,8 +6,10 @@
 
 ## 0. 强制协作规则与硬件红线
 
-1. **Gitea 仅支持 HTTPS（不支持 SSH）**：
-   - 拉取/推送务必使用 `https://gitea.xiaobaihome.cn/<用户名>/redwood-ipa-installer.git`，严禁配置 `git@gitea.xiaobaihome.cn:...` SSH 地址。
+1. **仓库同步地址（GitHub）**：
+   - SSH：`git@github.com:chashaochang/redwood-ipa-installer.git`
+   - HTTPS：`https://github.com/chashaochang/redwood-ipa-installer.git`
+   - 正常使用 `git pull origin main` / `git push origin main` 同步代码与实测报告即可。
 2. **NX789J 物理与系统红线**：
    - 严禁写入 `LUN 5 (sdf)`、`boot_b`、`vendor_boot_b`、Android `userdata`；
    - iOS 二进制 **严禁静态链接 `PrivateFrameworks`**（`scripts/build_macos.sh` 已内置 `otool -L` 硬拦截）；
@@ -21,7 +23,7 @@
 在 `redwood-ipa-installer` 根目录执行：
 
 ```bash
-# 1. 拉取最新代码（HTTPS）
+# 1. 拉取最新代码
 git pull origin main
 
 # 2. 运行宿主机单测（Mac 上会自动启用 ASan + UBSan）
@@ -80,7 +82,7 @@ python3 tests/test_ipa_installer_host.py
 
 ## 4. 若出现报错/异常：如何回传现场证据
 
-不要盲目大改代码；如果编译失败、助手返回错误或真机页面异常，请收集以下证据写进仓库根目录的 **`HANDOFF_REPORT.md`** 并用 HTTPS 推回 Gitea：
+不要盲目大改代码；如果编译失败、助手返回错误或真机页面异常，请收集以下证据写进仓库根目录的 **`HANDOFF_REPORT.md`** 并推回 `origin`：
 
 1. **手机端助手日志**：
    ```bash
@@ -92,4 +94,4 @@ python3 tests/test_ipa_installer_host.py
    ```
 3. **崩溃日志 / 截屏**：
    - 若 App 闪退，拉取 `/private/var/mobile/Library/Logs/CrashReporter/` 或 `/private/var/tmp/crash.log`；
-   - 将真机截屏保存到 `handoff_screenshots/`（勿提交大体积 `.ipa` 测试包到 Git），并在 `HANDOFF_REPORT.md` 写明现象、复现步骤与完整报错文本后推送至 `https://gitea.xiaobaihome.cn`。
+   - 将真机截屏保存到 `handoff_screenshots/`（勿提交大体积 `.ipa` 测试包到 Git），并在 `HANDOFF_REPORT.md` 写明现象、复现步骤与完整报错文本后推送至 `git@github.com:chashaochang/redwood-ipa-installer.git`（或 HTTPS 地址）。

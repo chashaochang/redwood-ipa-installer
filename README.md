@@ -50,22 +50,18 @@ redwood-ipa-installer/
 
 ---
 
-## 与 `gitea.xiaobaihome.cn` 同步（仅限 HTTPS）
+## 仓库同步（GitHub）
 
-> **注意**：`gitea.xiaobaihome.cn` **不支持 SSH**，请全程使用 **HTTPS** 协议同步：
-
-```bash
-# 绑定远程仓库（替换 <你的用户名>）
-git remote add origin https://gitea.xiaobaihome.cn/<你的用户名>/redwood-ipa-installer.git
-
-# 推送主分支（使用 Gitea 账号密码或 Personal Access Token）
-git push -u origin main
-```
+仓库地址：
+- SSH：`git@github.com:chashaochang/redwood-ipa-installer.git`
+- HTTPS：`https://github.com/chashaochang/redwood-ipa-installer.git`
 
 在家里的 Mac 上拉取：
 
 ```bash
-git clone https://gitea.xiaobaihome.cn/<你的用户名>/redwood-ipa-installer.git
+git clone git@github.com:chashaochang/redwood-ipa-installer.git
+# 或 HTTPS：
+# git clone https://github.com/chashaochang/redwood-ipa-installer.git
 cd redwood-ipa-installer
 ```
 
