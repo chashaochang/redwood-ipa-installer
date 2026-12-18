@@ -2,14 +2,15 @@
  * RedwoodIPAInstallerApp.m -- Native iOS 26.6.2 (NX789J / HakIOS) IPA Installer App.
  *
  * Features:
- *   - Registers as Owner for .ipa (com.apple.itunes.ipa): tapping an .ipa in Safari
- *     or Files opens an Android-style confirmation & install sheet directly.
+ *   - Registers as Owner for .ipa (com.apple.itunes.ipa) and rwipainst:// URLs:
+ *     tapping an .ipa opens a HarmonyOS / Android-style full-screen installer directly.
  *   - In-app file picker (UIDocumentPickerViewController) to choose local .ipa files.
  *   - Installed apps list under /var/jb/Applications with Open / Resign / Uninstall.
- *   - Spawns bundled setuid-root rw-ipainst-helper via posix_spawn() (zero PrivateFrameworks
- *     static linkage, zero idle timers/polling, zero shell execution).
+ *   - Spawns bundled setuid-root rw-ipainst-helper via posix_spawn() (zero system
+ *     private-framework static linkage, zero idle timers/polling, zero shell execution).
  */
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <errno.h>
@@ -48,10 +49,25 @@ static NSString *rwFormatBytes(uint64_t bytes) {
     return [NSString stringWithFormat:@"%.2f GB", val / (1024.0 * 1024.0 * 1024.0)];
 }
 
+static NSURL *rwResolveIncomingURL(NSURL *rawURL) {
+    if (rawURL == nil) return nil;
+    if (rawURL.isFileURL) return rawURL;
+    NSString *scheme = rawURL.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"rwipainst"]) {
+        NSURLComponents *comp = [NSURLComponents componentsWithURL:rawURL resolvingAgainstBaseURL:NO];
+        for (NSURLQueryItem *item in comp.queryItems) {
+            if ([item.name isEqualToString:@"path"] && item.value.length > 0) {
+                return [NSURL fileURLWithPath:item.value];
+            }
+        }
+    }
+    return rawURL;
+}
+
 static void rwOpenBundleID(NSString *bundleID) {
     if (bundleID.length == 0) return;
 
-    /* Dynamic runtime lookup only -- zero static PrivateFrameworks link */
+    /* Dynamic runtime lookup only -- zero private framework static linkage */
     Class wsCls = objc_getClass("LSApplicationWorkspace");
     if (wsCls != Nil) {
         SEL sDef = sel_registerName("defaultWorkspace");
@@ -89,6 +105,15 @@ static void rwOpenBundleID(NSString *bundleID) {
     }
 }
 
+static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cfg, CGFloat size) {
+    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+        NSMutableDictionary<NSAttributedStringKey, id> *out = [incoming mutableCopy] ?: [NSMutableDictionary dictionary];
+        out[NSFontAttributeName] = [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
+        return out;
+    };
+    return cfg;
+}
+
 /* ---- Bundled Helper Process Runner ---- */
 
 @interface RWHelperRunner : NSObject
@@ -117,7 +142,7 @@ static void rwOpenBundleID(NSString *bundleID) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (completionBlock) {
                     completionBlock(NO, nil, @"ERR_HELPER_MISSING",
-                        [NSString stringWithFormat:@"缺少助手组件: %@", helper]);
+                        [NSString stringWithFormat:@"缺少安装助手组件: %@", helper]);
                 }
             });
             return;
@@ -276,7 +301,7 @@ static void rwOpenBundleID(NSString *bundleID) {
 
         if (!ok && errMsg == nil) {
             errCode = @"ERR_EXIT";
-            errMsg = [NSString stringWithFormat:@"助手异常退出 (status=%d)", status];
+            errMsg = [NSString stringWithFormat:@"安装助手异常退出 (status=%d)", status];
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -289,39 +314,68 @@ static void rwOpenBundleID(NSString *bundleID) {
 
 @end
 
-/* ---- Android-Style Package Installer Confirmation Sheet ---- */
+/* ---- HarmonyOS / Android-Style Full-Screen Package Installer ---- */
 
-@interface RWInstallSheetViewController : UIViewController <UISheetPresentationControllerDelegate>
+@interface RWFullScreenInstallerViewController : UIViewController
 @property (nonatomic, copy) NSString *ipaPath;
 @property (nonatomic, copy) NSString *tempCleanupPath;
 @property (nonatomic, strong) NSURL *securityScopedURL;
 @property (nonatomic, assign) BOOL canDeleteSource;
 @property (nonatomic, copy) void (^onDidFinishInstall)(BOOL installed);
 
+/* Top bar */
+@property (nonatomic, strong) UIButton *topCloseButton;
+@property (nonatomic, strong) UILabel *topTitleLabel;
+@property (nonatomic, strong) UIButton *topInfoButton;
+
+/* Hero */
 @property (nonatomic, strong) UIImageView *iconView;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
-@property (nonatomic, strong) UILabel *badgeLabel;
-@property (nonatomic, strong) UILabel *detailsLabel;
-@property (nonatomic, strong) UIStackView *optionsStack;
-@property (nonatomic, strong) UISwitch *fpdecSwitch;
-@property (nonatomic, strong) UISwitch *deleteSourceSwitch;
-@property (nonatomic, strong) UIView *fpdecRow;
+@property (nonatomic, strong) UIView *statusPillView;
+@property (nonatomic, strong) UIActivityIndicatorView *pillSpinner;
+@property (nonatomic, strong) UIImageView *pillIconView;
+@property (nonatomic, strong) UILabel *pillLabel;
+
+/* Pre-install state */
+@property (nonatomic, strong) UIStackView *preInstallGroup;
+@property (nonatomic, strong) UILabel *promptLabel;
+@property (nonatomic, strong) UIView *optionsCard;
 @property (nonatomic, strong) UIView *deleteRow;
-@property (nonatomic, strong) UIProgressView *progressBar;
-@property (nonatomic, strong) UILabel *statusLabel;
-@property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, strong) UISwitch *deleteSourceSwitch;
+@property (nonatomic, strong) UIView *rowSeparator;
+@property (nonatomic, strong) UIView *fpdecRow;
+@property (nonatomic, strong) UISwitch *fpdecSwitch;
+@property (nonatomic, strong) UIView *detailsCard;
+@property (nonatomic, strong) UIStackView *detailsStack;
+
+/* Installing progress state */
+@property (nonatomic, strong) UIStackView *progressGroup;
+@property (nonatomic, strong) UILabel *percentLabel;
+@property (nonatomic, strong) UIView *progressTrack;
+@property (nonatomic, strong) UIView *progressFill;
+@property (nonatomic, strong) NSLayoutConstraint *progressWidthConstraint;
+@property (nonatomic, strong) UILabel *stageLabel;
+
+/* Result state */
+@property (nonatomic, strong) UIStackView *resultGroup;
+@property (nonatomic, strong) UIImageView *resultIconView;
+@property (nonatomic, strong) UILabel *resultTitleLabel;
+@property (nonatomic, strong) UILabel *resultSubtitleLabel;
+
+/* Bottom dual capsule action bar */
 @property (nonatomic, strong) UIButton *cancelButton;
 @property (nonatomic, strong) UIButton *primaryButton;
 
 @property (nonatomic, copy) NSString *tempIconPath;
 @property (nonatomic, strong) NSDictionary *inspectResult;
 @property (nonatomic, copy) NSString *installedBundleID;
+@property (nonatomic, assign) BOOL detailsVisible;
 @property (nonatomic, assign) BOOL installing;
 @property (nonatomic, assign) BOOL installSucceeded;
 @end
 
-@implementation RWInstallSheetViewController
+@implementation RWFullScreenInstallerViewController
 
 - (void)dealloc {
     [self cleanupTempFilesAndScope];
@@ -345,17 +399,7 @@ static void rwOpenBundleID(NSString *bundleID) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
-
-    if (self.sheetPresentationController != nil) {
-        self.sheetPresentationController.delegate = self;
-        self.sheetPresentationController.detents = @[
-            [UISheetPresentationControllerDetent mediumDetent],
-            [UISheetPresentationControllerDetent largeDetent]
-        ];
-        self.sheetPresentationController.prefersGrabberVisible = YES;
-        self.sheetPresentationController.preferredCornerRadius = 24.0;
-    }
-
+    self.modalInPresentation = YES;
     [self buildUI];
     [self startInspect];
 }
@@ -367,7 +411,7 @@ static void rwOpenBundleID(NSString *bundleID) {
     UILabel *lbl = [[UILabel alloc] init];
     lbl.translatesAutoresizingMaskIntoConstraints = NO;
     lbl.text = title;
-    lbl.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
+    lbl.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightRegular];
     lbl.textColor = [UIColor labelColor];
     lbl.numberOfLines = 2;
 
@@ -378,125 +422,167 @@ static void rwOpenBundleID(NSString *bundleID) {
     [row addSubview:lbl];
     [row addSubview:sw];
     [NSLayoutConstraint activateConstraints:@[
-        [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16.0],
         [lbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-12.0],
-        [lbl.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:4.0],
-        [lbl.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor constant:-4.0],
+        [lbl.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:10.0],
+        [lbl.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor constant:-10.0],
         [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16.0],
         [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [row.heightAnchor constraintGreaterThanOrEqualToConstant:40.0],
+        [row.heightAnchor constraintGreaterThanOrEqualToConstant:52.0],
     ]];
     return row;
 }
 
-- (void)buildUI {
-    UILabel *headerTitle = [[UILabel alloc] init];
-    headerTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    headerTitle.text = @"安装应用";
-    headerTitle.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold];
-    headerTitle.textAlignment = NSTextAlignmentCenter;
+- (UIView *)makeDetailRowWithKey:(NSString *)key value:(NSString *)value {
+    UIView *row = [[UIView alloc] init];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.iconView = [[UIImageView alloc] init];
-    self.iconView.translatesAutoresizingMaskIntoConstraints = NO;
-    self.iconView.layer.cornerRadius = 16.0;
-    self.iconView.layer.masksToBounds = YES;
-    self.iconView.backgroundColor = [UIColor secondarySystemBackgroundColor];
-    self.iconView.contentMode = UIViewContentModeScaleAspectFit;
-    self.iconView.tintColor = [UIColor systemBlueColor];
-    self.iconView.image = [UIImage systemImageNamed:@"shippingbox.fill"];
+    UILabel *kLbl = [[UILabel alloc] init];
+    kLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    kLbl.text = key;
+    kLbl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightRegular];
+    kLbl.textColor = [UIColor secondaryLabelColor];
+    [kLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [kLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
-    self.titleLabel = [[UILabel alloc] init];
-    self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.titleLabel.text = [self.ipaPath lastPathComponent] ?: @"正在读取 IPA...";
-    self.titleLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightBold];
-    self.titleLabel.numberOfLines = 2;
+    UILabel *vLbl = [[UILabel alloc] init];
+    vLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    vLbl.text = value;
+    vLbl.font = [UIFont monospacedDigitSystemFontOfSize:13.5 weight:UIFontWeightMedium];
+    vLbl.textColor = [UIColor labelColor];
+    vLbl.textAlignment = NSTextAlignmentRight;
+    vLbl.lineBreakMode = NSLineBreakByTruncatingMiddle;
 
-    self.subtitleLabel = [[UILabel alloc] init];
-    self.subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.subtitleLabel.text = @"正在解析包信息...";
-    self.subtitleLabel.font = [UIFont systemFontOfSize:13.0];
-    self.subtitleLabel.textColor = [UIColor secondaryLabelColor];
-    self.subtitleLabel.numberOfLines = 2;
-
-    self.badgeLabel = [[UILabel alloc] init];
-    self.badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.badgeLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
-    self.badgeLabel.textColor = [UIColor secondaryLabelColor];
-    self.badgeLabel.numberOfLines = 2;
-    self.badgeLabel.hidden = YES;
-
-    UIStackView *metaStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.titleLabel, self.subtitleLabel, self.badgeLabel]];
-    metaStack.translatesAutoresizingMaskIntoConstraints = NO;
-    metaStack.axis = UILayoutConstraintAxisVertical;
-    metaStack.spacing = 4.0;
-
-    UIView *infoCard = [[UIView alloc] init];
-    infoCard.translatesAutoresizingMaskIntoConstraints = NO;
-    infoCard.backgroundColor = [UIColor secondarySystemBackgroundColor];
-    infoCard.layer.cornerRadius = 14.0;
-
-    self.detailsLabel = [[UILabel alloc] init];
-    self.detailsLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.detailsLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.5 weight:UIFontWeightRegular];
-    self.detailsLabel.textColor = [UIColor labelColor];
-    self.detailsLabel.numberOfLines = 0;
-    self.detailsLabel.text = @"正在检查签名与磁盘空间...";
-
-    self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.spinner startAnimating];
-
-    [infoCard addSubview:self.detailsLabel];
-    [infoCard addSubview:self.spinner];
+    [row addSubview:kLbl];
+    [row addSubview:vLbl];
     [NSLayoutConstraint activateConstraints:@[
-        [self.detailsLabel.topAnchor constraintEqualToAnchor:infoCard.topAnchor constant:12.0],
-        [self.detailsLabel.leadingAnchor constraintEqualToAnchor:infoCard.leadingAnchor constant:14.0],
-        [self.detailsLabel.trailingAnchor constraintEqualToAnchor:infoCard.trailingAnchor constant:-42.0],
-        [self.detailsLabel.bottomAnchor constraintEqualToAnchor:infoCard.bottomAnchor constant:-12.0],
-        [self.spinner.centerYAnchor constraintEqualToAnchor:infoCard.centerYAnchor],
-        [self.spinner.trailingAnchor constraintEqualToAnchor:infoCard.trailingAnchor constant:-14.0],
+        [kLbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16.0],
+        [kLbl.topAnchor constraintEqualToAnchor:row.topAnchor constant:7.0],
+        [kLbl.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-7.0],
+
+        [vLbl.leadingAnchor constraintGreaterThanOrEqualToAnchor:kLbl.trailingAnchor constant:12.0],
+        [vLbl.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16.0],
+        [vLbl.centerYAnchor constraintEqualToAnchor:kLbl.centerYAnchor],
+    ]];
+    return row;
+}
+
+- (void)setStatusPillIcon:(NSString *)symbolName color:(UIColor *)color text:(NSString *)text spinning:(BOOL)spinning {
+    self.pillLabel.text = text;
+    if (spinning) {
+        self.pillIconView.hidden = YES;
+        self.pillSpinner.hidden = NO;
+        [self.pillSpinner startAnimating];
+        self.pillLabel.textColor = [UIColor secondaryLabelColor];
+        self.statusPillView.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    } else {
+        [self.pillSpinner stopAnimating];
+        self.pillSpinner.hidden = YES;
+        self.pillIconView.hidden = NO;
+        UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIFontWeightSemibold];
+        self.pillIconView.image = [UIImage systemImageNamed:symbolName withConfiguration:symCfg];
+        self.pillIconView.tintColor = color;
+        self.pillLabel.textColor = color;
+        self.statusPillView.backgroundColor = [color colorWithAlphaComponent:0.12];
+    }
+}
+
+- (void)updateProgressFraction:(float)fraction {
+    float clamped = (fraction < 0.02f) ? 0.02f : ((fraction > 1.0f) ? 1.0f : fraction);
+    if (self.progressWidthConstraint != nil) {
+        self.progressWidthConstraint.active = NO;
+    }
+    self.progressWidthConstraint = [self.progressFill.widthAnchor constraintEqualToAnchor:self.progressTrack.widthAnchor
+                                                                              multiplier:(CGFloat)clamped];
+    self.progressWidthConstraint.active = YES;
+    [UIView animateWithDuration:0.20 animations:^{
+        [self.progressTrack layoutIfNeeded];
+    }];
+}
+
+- (void)setStagePreInstall {
+    self.preInstallGroup.hidden = NO;
+    self.progressGroup.hidden = YES;
+    self.resultGroup.hidden = YES;
+}
+
+- (void)setStageInstalling {
+    self.preInstallGroup.hidden = YES;
+    self.progressGroup.hidden = NO;
+    self.resultGroup.hidden = YES;
+}
+
+- (void)setStageResult {
+    self.preInstallGroup.hidden = YES;
+    self.progressGroup.hidden = YES;
+    self.resultGroup.hidden = NO;
+}
+
+- (void)buildUI {
+    /* 1. Minimal Top Bar */
+    UIView *topBar = [[UIView alloc] init];
+    topBar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIImageSymbolConfiguration *closeSym = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIFontWeightBold];
+    UIButtonConfiguration *closeCfg = [UIButtonConfiguration grayButtonConfiguration];
+    closeCfg.image = [UIImage systemImageNamed:@"xmark" withConfiguration:closeSym];
+    closeCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    closeCfg.baseForegroundColor = [UIColor labelColor];
+    self.topCloseButton = [UIButton buttonWithConfiguration:closeCfg primaryAction:nil];
+    self.topCloseButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.topCloseButton addTarget:self action:@selector(onCancelTap) forControlEvents:UIControlEventTouchUpInside];
+
+    self.topTitleLabel = [[UILabel alloc] init];
+    self.topTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.topTitleLabel.text = @"应用安装";
+    self.topTitleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold];
+    self.topTitleLabel.textAlignment = NSTextAlignmentCenter;
+
+    UIImageSymbolConfiguration *infoSym = [UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIFontWeightMedium];
+    UIButtonConfiguration *infoCfg = [UIButtonConfiguration plainButtonConfiguration];
+    infoCfg.image = [UIImage systemImageNamed:@"info.circle" withConfiguration:infoSym];
+    infoCfg.baseForegroundColor = [UIColor secondaryLabelColor];
+    self.topInfoButton = [UIButton buttonWithConfiguration:infoCfg primaryAction:nil];
+    self.topInfoButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.topInfoButton.hidden = YES;
+    [self.topInfoButton addTarget:self action:@selector(onToggleDetailsTap) forControlEvents:UIControlEventTouchUpInside];
+
+    [topBar addSubview:self.topCloseButton];
+    [topBar addSubview:self.topTitleLabel];
+    [topBar addSubview:self.topInfoButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [topBar.heightAnchor constraintEqualToConstant:48.0],
+
+        [self.topCloseButton.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor constant:16.0],
+        [self.topCloseButton.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [self.topCloseButton.widthAnchor constraintEqualToConstant:34.0],
+        [self.topCloseButton.heightAnchor constraintEqualToConstant:34.0],
+
+        [self.topInfoButton.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor constant:-16.0],
+        [self.topInfoButton.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [self.topInfoButton.widthAnchor constraintEqualToConstant:36.0],
+        [self.topInfoButton.heightAnchor constraintEqualToConstant:36.0],
+
+        [self.topTitleLabel.centerXAnchor constraintEqualToAnchor:topBar.centerXAnchor],
+        [self.topTitleLabel.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [self.topTitleLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.topCloseButton.trailingAnchor constant:8.0],
+        [self.topTitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.topInfoButton.leadingAnchor constant:-8.0],
     ]];
 
-    UISwitch *fpSw = nil;
-    self.fpdecRow = [self makeSwitchRowWithTitle:@"尝试使用本机 FairPlay 凭据解密 (cryptid=1)" switchOut:&fpSw];
-    self.fpdecSwitch = fpSw;
-    self.fpdecSwitch.on = [[NSFileManager defaultManager] fileExistsAtPath:kFpArmedMarker];
-    self.fpdecRow.hidden = YES;
-
-    UISwitch *delSw = nil;
-    self.deleteRow = [self makeSwitchRowWithTitle:@"安装后删除原 .ipa 文件（节省空间）" switchOut:&delSw];
-    self.deleteSourceSwitch = delSw;
-    self.deleteSourceSwitch.on = NO;
-    self.deleteRow.hidden = !self.canDeleteSource;
-
-    self.optionsStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.fpdecRow, self.deleteRow]];
-    self.optionsStack.translatesAutoresizingMaskIntoConstraints = NO;
-    self.optionsStack.axis = UILayoutConstraintAxisVertical;
-    self.optionsStack.spacing = 6.0;
-
-    self.progressBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-    self.progressBar.translatesAutoresizingMaskIntoConstraints = NO;
-    self.progressBar.progress = 0.0f;
-    self.progressBar.hidden = YES;
-
-    self.statusLabel = [[UILabel alloc] init];
-    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.statusLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
-    self.statusLabel.textColor = [UIColor secondaryLabelColor];
-    self.statusLabel.numberOfLines = 0;
-    self.statusLabel.hidden = YES;
-
-    UIButtonConfiguration *cancelCfg = [UIButtonConfiguration tintedButtonConfiguration];
+    /* 2. Bottom Fixed Dual Capsule Action Bar */
+    UIButtonConfiguration *cancelCfg = rwApplySemiboldTitleFont([UIButtonConfiguration grayButtonConfiguration], 17.0);
     cancelCfg.title = @"取消";
-    cancelCfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+    cancelCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    cancelCfg.baseForegroundColor = [UIColor labelColor];
     self.cancelButton = [UIButton buttonWithConfiguration:cancelCfg primaryAction:nil];
     self.cancelButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.cancelButton addTarget:self action:@selector(onCancelTap) forControlEvents:UIControlEventTouchUpInside];
 
-    UIButtonConfiguration *primCfg = [UIButtonConfiguration filledButtonConfiguration];
+    UIButtonConfiguration *primCfg = rwApplySemiboldTitleFont([UIButtonConfiguration filledButtonConfiguration], 17.0);
     primCfg.title = @"安装";
-    primCfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+    primCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    primCfg.baseBackgroundColor = [UIColor systemBlueColor];
     self.primaryButton = [UIButton buttonWithConfiguration:primCfg primaryAction:nil];
     self.primaryButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.primaryButton.enabled = NO;
@@ -505,56 +591,388 @@ static void rwOpenBundleID(NSString *bundleID) {
     UIStackView *btnStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.cancelButton, self.primaryButton]];
     btnStack.translatesAutoresizingMaskIntoConstraints = NO;
     btnStack.axis = UILayoutConstraintAxisHorizontal;
-    btnStack.spacing = 12.0;
+    btnStack.spacing = 14.0;
     btnStack.distribution = UIStackViewDistributionFillEqually;
 
-    [self.view addSubview:headerTitle];
-    [self.view addSubview:self.iconView];
-    [self.view addSubview:metaStack];
-    [self.view addSubview:infoCard];
-    [self.view addSubview:self.optionsStack];
-    [self.view addSubview:self.progressBar];
-    [self.view addSubview:self.statusLabel];
+    /* 3. Scrollable Centered Body */
+    UIScrollView *scrollView = [[UIScrollView alloc] init];
+    scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    scrollView.showsVerticalScrollIndicator = YES;
+    scrollView.alwaysBounceVertical = YES;
+
+    UIView *contentView = [[UIView alloc] init];
+    contentView.translatesAutoresizingMaskIntoConstraints = NO;
+    [scrollView addSubview:contentView];
+
+    /* Hero Icon with subtle elevation */
+    UIView *iconShadowView = [[UIView alloc] init];
+    iconShadowView.translatesAutoresizingMaskIntoConstraints = NO;
+    iconShadowView.layer.shadowColor = [[UIColor blackColor] CGColor];
+    iconShadowView.layer.shadowOpacity = 0.14f;
+    iconShadowView.layer.shadowRadius = 14.0;
+    iconShadowView.layer.shadowOffset = CGSizeMake(0.0, 6.0);
+
+    self.iconView = [[UIImageView alloc] init];
+    self.iconView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.iconView.layer.cornerRadius = 22.0;
+    self.iconView.layer.cornerCurve = kCACornerCurveContinuous;
+    self.iconView.layer.masksToBounds = YES;
+    self.iconView.layer.borderWidth = 0.5;
+    self.iconView.layer.borderColor = [[UIColor colorWithWhite:0.5 alpha:0.20] CGColor];
+    self.iconView.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.iconView.contentMode = UIViewContentModeCenter;
+    self.iconView.tintColor = [UIColor systemBlueColor];
+    UIImageSymbolConfiguration *placeholderSym = [UIImageSymbolConfiguration configurationWithPointSize:40.0 weight:UIFontWeightRegular];
+    self.iconView.image = [UIImage systemImageNamed:@"app.dashed" withConfiguration:placeholderSym];
+    [iconShadowView addSubview:self.iconView];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [iconShadowView.widthAnchor constraintEqualToConstant:96.0],
+        [iconShadowView.heightAnchor constraintEqualToConstant:96.0],
+        [self.iconView.topAnchor constraintEqualToAnchor:iconShadowView.topAnchor],
+        [self.iconView.bottomAnchor constraintEqualToAnchor:iconShadowView.bottomAnchor],
+        [self.iconView.leadingAnchor constraintEqualToAnchor:iconShadowView.leadingAnchor],
+        [self.iconView.trailingAnchor constraintEqualToAnchor:iconShadowView.trailingAnchor],
+    ]];
+
+    self.titleLabel = [[UILabel alloc] init];
+    self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.titleLabel.text = [[self.ipaPath lastPathComponent] stringByDeletingPathExtension] ?: @"正在读取应用";
+    self.titleLabel.font = [UIFont systemFontOfSize:24.0 weight:UIFontWeightBold];
+    self.titleLabel.textColor = [UIColor labelColor];
+    self.titleLabel.textAlignment = NSTextAlignmentCenter;
+    self.titleLabel.numberOfLines = 2;
+
+    self.subtitleLabel = [[UILabel alloc] init];
+    self.subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.subtitleLabel.text = @"正在解析安装包信息...";
+    self.subtitleLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightRegular];
+    self.subtitleLabel.textColor = [UIColor secondaryLabelColor];
+    self.subtitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.subtitleLabel.numberOfLines = 1;
+    self.subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    /* Status Pill */
+    self.statusPillView = [[UIView alloc] init];
+    self.statusPillView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusPillView.layer.cornerRadius = 15.0;
+    self.statusPillView.layer.cornerCurve = kCACornerCurveContinuous;
+    self.statusPillView.backgroundColor = [UIColor secondarySystemBackgroundColor];
+
+    self.pillSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    self.pillSpinner.translatesAutoresizingMaskIntoConstraints = NO;
+    self.pillSpinner.transform = CGAffineTransformMakeScale(0.8, 0.8);
+    [self.pillSpinner startAnimating];
+
+    self.pillIconView = [[UIImageView alloc] init];
+    self.pillIconView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.pillIconView.contentMode = UIViewContentModeScaleAspectFit;
+    self.pillIconView.hidden = YES;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.pillIconView.widthAnchor constraintEqualToConstant:15.0],
+        [self.pillIconView.heightAnchor constraintEqualToConstant:15.0],
+    ]];
+
+    self.pillLabel = [[UILabel alloc] init];
+    self.pillLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.pillLabel.text = @"正在检查签名与兼容性...";
+    self.pillLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    self.pillLabel.textColor = [UIColor secondaryLabelColor];
+    self.pillLabel.numberOfLines = 1;
+
+    UIStackView *pillStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.pillSpinner, self.pillIconView, self.pillLabel]];
+    pillStack.translatesAutoresizingMaskIntoConstraints = NO;
+    pillStack.axis = UILayoutConstraintAxisHorizontal;
+    pillStack.alignment = UIStackViewAlignmentCenter;
+    pillStack.spacing = 6.0;
+    [self.statusPillView addSubview:pillStack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.statusPillView.heightAnchor constraintGreaterThanOrEqualToConstant:30.0],
+        [pillStack.topAnchor constraintEqualToAnchor:self.statusPillView.topAnchor constant:6.0],
+        [pillStack.bottomAnchor constraintEqualToAnchor:self.statusPillView.bottomAnchor constant:-6.0],
+        [pillStack.leadingAnchor constraintEqualToAnchor:self.statusPillView.leadingAnchor constant:12.0],
+        [pillStack.trailingAnchor constraintEqualToAnchor:self.statusPillView.trailingAnchor constant:-12.0],
+    ]];
+
+    /* Middle State 1: Pre-Install Group */
+    self.promptLabel = [[UILabel alloc] init];
+    self.promptLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.promptLabel.text = @"即将准备安装此应用";
+    self.promptLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightMedium];
+    self.promptLabel.textColor = [UIColor secondaryLabelColor];
+    self.promptLabel.textAlignment = NSTextAlignmentCenter;
+    self.promptLabel.numberOfLines = 2;
+
+    UISwitch *delSw = nil;
+    self.deleteRow = [self makeSwitchRowWithTitle:@"安装完成后删除原安装包" switchOut:&delSw];
+    self.deleteSourceSwitch = delSw;
+    self.deleteSourceSwitch.on = NO;
+    self.deleteRow.hidden = !self.canDeleteSource;
+
+    self.rowSeparator = [[UIView alloc] init];
+    self.rowSeparator.translatesAutoresizingMaskIntoConstraints = NO;
+    self.rowSeparator.backgroundColor = [UIColor separatorColor];
+    self.rowSeparator.hidden = YES;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.rowSeparator.heightAnchor constraintEqualToConstant:0.5],
+    ]];
+
+    UISwitch *fpSw = nil;
+    self.fpdecRow = [self makeSwitchRowWithTitle:@"尝试使用本机凭据解密 (未砸壳包)" switchOut:&fpSw];
+    self.fpdecSwitch = fpSw;
+    self.fpdecSwitch.on = [[NSFileManager defaultManager] fileExistsAtPath:kFpArmedMarker];
+    self.fpdecRow.hidden = YES;
+
+    UIStackView *optInnerStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.deleteRow, self.rowSeparator, self.fpdecRow]];
+    optInnerStack.translatesAutoresizingMaskIntoConstraints = NO;
+    optInnerStack.axis = UILayoutConstraintAxisVertical;
+    optInnerStack.spacing = 0.0;
+
+    self.optionsCard = [[UIView alloc] init];
+    self.optionsCard.translatesAutoresizingMaskIntoConstraints = NO;
+    self.optionsCard.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.optionsCard.layer.cornerRadius = 16.0;
+    self.optionsCard.layer.cornerCurve = kCACornerCurveContinuous;
+    self.optionsCard.hidden = YES;
+    [self.optionsCard addSubview:optInnerStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [optInnerStack.topAnchor constraintEqualToAnchor:self.optionsCard.topAnchor],
+        [optInnerStack.bottomAnchor constraintEqualToAnchor:self.optionsCard.bottomAnchor],
+        [optInnerStack.leadingAnchor constraintEqualToAnchor:self.optionsCard.leadingAnchor],
+        [optInnerStack.trailingAnchor constraintEqualToAnchor:self.optionsCard.trailingAnchor],
+    ]];
+
+    self.detailsStack = [[UIStackView alloc] init];
+    self.detailsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    self.detailsStack.axis = UILayoutConstraintAxisVertical;
+    self.detailsStack.spacing = 2.0;
+
+    self.detailsCard = [[UIView alloc] init];
+    self.detailsCard.translatesAutoresizingMaskIntoConstraints = NO;
+    self.detailsCard.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.detailsCard.layer.cornerRadius = 16.0;
+    self.detailsCard.layer.cornerCurve = kCACornerCurveContinuous;
+    self.detailsCard.hidden = YES;
+    [self.detailsCard addSubview:self.detailsStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.detailsStack.topAnchor constraintEqualToAnchor:self.detailsCard.topAnchor constant:8.0],
+        [self.detailsStack.bottomAnchor constraintEqualToAnchor:self.detailsCard.bottomAnchor constant:-8.0],
+        [self.detailsStack.leadingAnchor constraintEqualToAnchor:self.detailsCard.leadingAnchor],
+        [self.detailsStack.trailingAnchor constraintEqualToAnchor:self.detailsCard.trailingAnchor],
+    ]];
+
+    self.preInstallGroup = [[UIStackView alloc] initWithArrangedSubviews:@[self.promptLabel, self.optionsCard, self.detailsCard]];
+    self.preInstallGroup.translatesAutoresizingMaskIntoConstraints = NO;
+    self.preInstallGroup.axis = UILayoutConstraintAxisVertical;
+    self.preInstallGroup.spacing = 16.0;
+
+    /* Middle State 2: Installing Progress Group */
+    self.percentLabel = [[UILabel alloc] init];
+    self.percentLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.percentLabel.text = @"0%";
+    self.percentLabel.font = [UIFont monospacedDigitSystemFontOfSize:40.0 weight:UIFontWeightBold];
+    self.percentLabel.textColor = [UIColor labelColor];
+    self.percentLabel.textAlignment = NSTextAlignmentCenter;
+
+    self.progressTrack = [[UIView alloc] init];
+    self.progressTrack.translatesAutoresizingMaskIntoConstraints = NO;
+    self.progressTrack.backgroundColor = [UIColor tertiarySystemFillColor];
+    self.progressTrack.layer.cornerRadius = 5.0;
+    self.progressTrack.layer.masksToBounds = YES;
+
+    self.progressFill = [[UIView alloc] init];
+    self.progressFill.translatesAutoresizingMaskIntoConstraints = NO;
+    self.progressFill.backgroundColor = [UIColor systemBlueColor];
+    self.progressFill.layer.cornerRadius = 5.0;
+    [self.progressTrack addSubview:self.progressFill];
+
+    self.progressWidthConstraint = [self.progressFill.widthAnchor constraintEqualToAnchor:self.progressTrack.widthAnchor multiplier:0.03];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.progressTrack.heightAnchor constraintEqualToConstant:10.0],
+        [self.progressFill.topAnchor constraintEqualToAnchor:self.progressTrack.topAnchor],
+        [self.progressFill.bottomAnchor constraintEqualToAnchor:self.progressTrack.bottomAnchor],
+        [self.progressFill.leadingAnchor constraintEqualToAnchor:self.progressTrack.leadingAnchor],
+        self.progressWidthConstraint,
+    ]];
+
+    self.stageLabel = [[UILabel alloc] init];
+    self.stageLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.stageLabel.text = @"正在准备安装...";
+    self.stageLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    self.stageLabel.textColor = [UIColor labelColor];
+    self.stageLabel.textAlignment = NSTextAlignmentCenter;
+    self.stageLabel.numberOfLines = 2;
+
+    UILabel *progressHintLabel = [[UILabel alloc] init];
+    progressHintLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    progressHintLabel.text = @"安装过程中请勿退出此页面";
+    progressHintLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular];
+    progressHintLabel.textColor = [UIColor secondaryLabelColor];
+    progressHintLabel.textAlignment = NSTextAlignmentCenter;
+
+    self.progressGroup = [[UIStackView alloc] initWithArrangedSubviews:@[
+        self.percentLabel, self.progressTrack, self.stageLabel, progressHintLabel
+    ]];
+    self.progressGroup.translatesAutoresizingMaskIntoConstraints = NO;
+    self.progressGroup.axis = UILayoutConstraintAxisVertical;
+    self.progressGroup.alignment = UIStackViewAlignmentCenter;
+    self.progressGroup.spacing = 14.0;
+    self.progressGroup.hidden = YES;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.progressTrack.widthAnchor constraintEqualToAnchor:self.progressGroup.widthAnchor],
+    ]];
+
+    /* Middle State 3: Result Group */
+    self.resultIconView = [[UIImageView alloc] init];
+    self.resultIconView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.resultIconView.contentMode = UIViewContentModeScaleAspectFit;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.resultIconView.widthAnchor constraintEqualToConstant:60.0],
+        [self.resultIconView.heightAnchor constraintEqualToConstant:60.0],
+    ]];
+
+    self.resultTitleLabel = [[UILabel alloc] init];
+    self.resultTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.resultTitleLabel.font = [UIFont systemFontOfSize:22.0 weight:UIFontWeightBold];
+    self.resultTitleLabel.textColor = [UIColor labelColor];
+    self.resultTitleLabel.textAlignment = NSTextAlignmentCenter;
+
+    self.resultSubtitleLabel = [[UILabel alloc] init];
+    self.resultSubtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.resultSubtitleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
+    self.resultSubtitleLabel.textColor = [UIColor secondaryLabelColor];
+    self.resultSubtitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.resultSubtitleLabel.numberOfLines = 0;
+
+    self.resultGroup = [[UIStackView alloc] initWithArrangedSubviews:@[
+        self.resultIconView, self.resultTitleLabel, self.resultSubtitleLabel
+    ]];
+    self.resultGroup.translatesAutoresizingMaskIntoConstraints = NO;
+    self.resultGroup.axis = UILayoutConstraintAxisVertical;
+    self.resultGroup.alignment = UIStackViewAlignmentCenter;
+    self.resultGroup.spacing = 10.0;
+    self.resultGroup.hidden = YES;
+
+    UIStackView *stateStack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        self.preInstallGroup, self.progressGroup, self.resultGroup
+    ]];
+    stateStack.translatesAutoresizingMaskIntoConstraints = NO;
+    stateStack.axis = UILayoutConstraintAxisVertical;
+    stateStack.spacing = 0.0;
+
+    [contentView addSubview:iconShadowView];
+    [contentView addSubview:self.titleLabel];
+    [contentView addSubview:self.subtitleLabel];
+    [contentView addSubview:self.statusPillView];
+    [contentView addSubview:stateStack];
+
+    [self.view addSubview:topBar];
+    [self.view addSubview:scrollView];
     [self.view addSubview:btnStack];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [headerTitle.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16.0],
-        [headerTitle.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
-        [headerTitle.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
+        [topBar.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [topBar.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [topBar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
 
-        [self.iconView.topAnchor constraintEqualToAnchor:headerTitle.bottomAnchor constant:18.0],
-        [self.iconView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
-        [self.iconView.widthAnchor constraintEqualToConstant:72.0],
-        [self.iconView.heightAnchor constraintEqualToConstant:72.0],
-
-        [metaStack.topAnchor constraintEqualToAnchor:self.iconView.topAnchor],
-        [metaStack.leadingAnchor constraintEqualToAnchor:self.iconView.trailingAnchor constant:14.0],
-        [metaStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
-        [metaStack.bottomAnchor constraintGreaterThanOrEqualToAnchor:self.iconView.bottomAnchor],
-
-        [infoCard.topAnchor constraintEqualToAnchor:metaStack.bottomAnchor constant:18.0],
-        [infoCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
-        [infoCard.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
-
-        [self.optionsStack.topAnchor constraintEqualToAnchor:infoCard.bottomAnchor constant:12.0],
-        [self.optionsStack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
-        [self.optionsStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
-
-        [self.progressBar.topAnchor constraintEqualToAnchor:self.optionsStack.bottomAnchor constant:14.0],
-        [self.progressBar.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
-        [self.progressBar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
-
-        [self.statusLabel.topAnchor constraintEqualToAnchor:self.progressBar.bottomAnchor constant:8.0],
-        [self.statusLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
-        [self.statusLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
-
-        [btnStack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
-        [btnStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
+        [btnStack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24.0],
+        [btnStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24.0],
         [btnStack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16.0],
-        [btnStack.heightAnchor constraintEqualToConstant:50.0],
-        [btnStack.topAnchor constraintGreaterThanOrEqualToAnchor:self.statusLabel.bottomAnchor constant:16.0],
+        [btnStack.heightAnchor constraintEqualToConstant:52.0],
+
+        [scrollView.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
+        [scrollView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [scrollView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [scrollView.bottomAnchor constraintEqualToAnchor:btnStack.topAnchor constant:-12.0],
+
+        [contentView.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor],
+        [contentView.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor],
+        [contentView.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor],
+        [contentView.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor],
+        [contentView.widthAnchor constraintEqualToAnchor:scrollView.frameLayoutGuide.widthAnchor],
+
+        [iconShadowView.topAnchor constraintEqualToAnchor:contentView.topAnchor constant:36.0],
+        [iconShadowView.centerXAnchor constraintEqualToAnchor:contentView.centerXAnchor],
+
+        [self.titleLabel.topAnchor constraintEqualToAnchor:iconShadowView.bottomAnchor constant:20.0],
+        [self.titleLabel.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:28.0],
+        [self.titleLabel.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-28.0],
+
+        [self.subtitleLabel.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:6.0],
+        [self.subtitleLabel.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:28.0],
+        [self.subtitleLabel.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-28.0],
+
+        [self.statusPillView.topAnchor constraintEqualToAnchor:self.subtitleLabel.bottomAnchor constant:14.0],
+        [self.statusPillView.centerXAnchor constraintEqualToAnchor:contentView.centerXAnchor],
+        [self.statusPillView.leadingAnchor constraintGreaterThanOrEqualToAnchor:contentView.leadingAnchor constant:28.0],
+        [self.statusPillView.trailingAnchor constraintLessThanOrEqualToAnchor:contentView.trailingAnchor constant:-28.0],
+
+        [stateStack.topAnchor constraintEqualToAnchor:self.statusPillView.bottomAnchor constant:34.0],
+        [stateStack.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:24.0],
+        [stateStack.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-24.0],
+        [stateStack.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-20.0],
     ]];
+}
+
+- (void)populateDetailsCardWithResult:(NSDictionary *)result {
+    for (UIView *sub in [self.detailsStack.arrangedSubviews copy]) {
+        [self.detailsStack removeArrangedSubview:sub];
+        [sub removeFromSuperview];
+    }
+
+    NSString *bid = [result[@"bundle_id"] description] ?: @"-";
+    uint64_t zipSize = [result[@"zip_size"] unsignedLongLongValue];
+    uint64_t unpackedSize = [result[@"unpacked_size"] unsignedLongLongValue];
+    uint64_t diskFree = [result[@"disk_free"] unsignedLongLongValue];
+    BOOL arm64e = [result[@"has_arm64e"] boolValue];
+    BOOL arm64 = [result[@"has_arm64"] boolValue];
+    NSString *archStr = (arm64 && arm64e) ? @"arm64 + arm64e" : (arm64e ? @"arm64e" : (arm64 ? @"arm64" : @"未知"));
+
+    NSArray<NSArray<NSString *> *> *rows = @[
+        @[@"应用标识", bid.length ? bid : [result[@"app_dir"] description] ?: @"-"],
+        @[@"安装包大小", rwFormatBytes(zipSize)],
+        @[@"解压后体积", rwFormatBytes(unpackedSize)],
+        @[@"可用空间", rwFormatBytes(diskFree)],
+        @[@"芯片架构", archStr],
+    ];
+    for (NSArray<NSString *> *pair in rows) {
+        [self.detailsStack addArrangedSubview:[self makeDetailRowWithKey:pair[0] value:pair[1]]];
+    }
+}
+
+- (void)onToggleDetailsTap {
+    if (self.installing || self.inspectResult == nil) return;
+    self.detailsVisible = !self.detailsVisible;
+    [UIView animateWithDuration:0.22 animations:^{
+        self.detailsCard.hidden = !self.detailsVisible;
+        UIImageSymbolConfiguration *infoSym = [UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIFontWeightMedium];
+        UIButtonConfiguration *cfg = [self.topInfoButton.configuration copy];
+        cfg.image = [UIImage systemImageNamed:(self.detailsVisible ? @"info.circle.fill" : @"info.circle")
+                             withConfiguration:infoSym];
+        cfg.baseForegroundColor = self.detailsVisible ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor];
+        self.topInfoButton.configuration = cfg;
+        [self.view layoutIfNeeded];
+    }];
+}
+
+- (void)showBlockedResultWithPill:(NSString *)pillText
+                            title:(NSString *)title
+                         subtitle:(NSString *)subtitle {
+    [self setStatusPillIcon:@"xmark.octagon.fill" color:[UIColor systemRedColor] text:pillText spinning:NO];
+    [self setStageResult];
+    UIImageSymbolConfiguration *sym = [UIImageSymbolConfiguration configurationWithPointSize:54.0 weight:UIFontWeightMedium];
+    self.resultIconView.image = [UIImage systemImageNamed:@"xmark.circle.fill" withConfiguration:sym];
+    self.resultIconView.tintColor = [UIColor systemRedColor];
+    self.resultTitleLabel.text = title;
+    self.resultSubtitleLabel.text = subtitle;
+
+    UIButtonConfiguration *cCfg = [self.cancelButton.configuration copy];
+    cCfg.title = @"关闭";
+    self.cancelButton.configuration = cCfg;
+    self.primaryButton.hidden = YES;
 }
 
 - (void)startInspect {
@@ -568,14 +986,13 @@ static void rwOpenBundleID(NSString *bundleID) {
                           completion:^(BOOL ok, NSDictionary *result, NSString *errCode, NSString *errMsg) {
         __strong typeof(weakSelf) s = weakSelf;
         if (s == nil) return;
-        [s.spinner stopAnimating];
-        s.spinner.hidden = YES;
 
         if (!ok || result == nil) {
-            s.titleLabel.text = @"无法安装此 IPA";
-            s.subtitleLabel.text = errCode ?: @"ERR_BAD_IPA";
-            s.detailsLabel.text = errMsg ?: @"未能识别有效的 iOS 应用包";
-            s.detailsLabel.textColor = [UIColor systemRedColor];
+            s.titleLabel.text = @"无法安装此应用";
+            s.subtitleLabel.text = [s.ipaPath lastPathComponent] ?: @"安装包无效";
+            [s showBlockedResultWithPill:(errCode ?: @"安装包解析失败")
+                                   title:@"无法读取安装包"
+                                subtitle:(errMsg ?: @"未能识别有效的 iOS 应用包 (.ipa)")];
             return;
         }
 
@@ -589,74 +1006,67 @@ static void rwOpenBundleID(NSString *bundleID) {
         }
 
         NSString *name = [result[@"display_name"] description] ?: @"未知应用";
-        NSString *bid = [result[@"bundle_id"] description] ?: @"";
         NSString *ver = [result[@"version"] description] ?: @"";
         uint64_t zipSize = [result[@"zip_size"] unsignedLongLongValue];
-        uint64_t unpackedSize = [result[@"unpacked_size"] unsignedLongLongValue];
-        uint64_t diskFree = [result[@"disk_free"] unsignedLongLongValue];
         BOOL hasSpace = [result[@"has_space"] boolValue];
         BOOL isEnc = [result[@"is_encrypted"] boolValue];
         BOOL exists = [result[@"exists_installed"] boolValue];
         BOOL isProt = [result[@"is_protected"] boolValue];
-        BOOL arm64e = [result[@"has_arm64e"] boolValue];
-        BOOL arm64 = [result[@"has_arm64"] boolValue];
 
         s.titleLabel.text = name;
-        s.subtitleLabel.text = [NSString stringWithFormat:@"%@  ·  %@",
-            ver.length ? [NSString stringWithFormat:@"v%@", ver] : @"版本未知",
-            bid.length ? bid : [result[@"app_dir"] description]];
+        s.subtitleLabel.text = ver.length
+            ? [NSString stringWithFormat:@"版本 %@  ·  %@", ver, rwFormatBytes(zipSize)]
+            : rwFormatBytes(zipSize);
 
-        NSString *archStr = (arm64 && arm64e) ? @"arm64 + arm64e" : (arm64e ? @"arm64e" : (arm64 ? @"arm64" : @"未知架构"));
-        s.detailsLabel.text = [NSString stringWithFormat:
-            @"安装包：%@   解压后：%@\n可用空间：%@   架构：%@\n目标位置：/var/jb/Applications/%@",
-            rwFormatBytes(zipSize),
-            rwFormatBytes(unpackedSize),
-            rwFormatBytes(diskFree),
-            archStr,
-            [result[@"app_dir"] description]];
+        [s populateDetailsCardWithResult:result];
+        s.topInfoButton.hidden = NO;
 
-        s.badgeLabel.hidden = NO;
         if (isProt) {
-            s.badgeLabel.text = @"受保护的系统越狱组件，禁止覆盖";
-            s.badgeLabel.textColor = [UIColor systemRedColor];
-            s.primaryButton.enabled = NO;
+            [s showBlockedResultWithPill:@"系统核心组件 · 禁止覆盖"
+                                   title:@"无法安装此应用"
+                                subtitle:@"这是受保护的系统越狱组件，不能被替换。"];
             return;
         }
         if (!hasSpace) {
-            s.badgeLabel.text = @"/private/var 可用空间不足，请先清理旧应用或 .ipa";
-            s.badgeLabel.textColor = [UIColor systemRedColor];
-            s.primaryButton.enabled = NO;
+            [s showBlockedResultWithPill:@"手机可用空间不足"
+                                   title:@"可用空间不足"
+                                subtitle:@"需要更多存储空间才能解压并安装此应用，请先清理旧应用或安装包。"];
             return;
         }
 
         if (isEnc) {
             s.fpdecRow.hidden = NO;
-            s.badgeLabel.text = @"检测到 FairPlay 加密 (cryptid=1)：未砸壳包";
-            s.badgeLabel.textColor = [UIColor systemOrangeColor];
+            [s setStatusPillIcon:@"exclamationmark.shield.fill"
+                           color:[UIColor systemOrangeColor]
+                            text:@"未砸壳加密包 · 需尝试解密"
+                        spinning:NO];
         } else if (exists) {
-            s.badgeLabel.text = @"已安装同名应用 · 将覆盖更新";
-            s.badgeLabel.textColor = [UIColor systemBlueColor];
+            [s setStatusPillIcon:@"arrow.triangle.2.circlepath.circle.fill"
+                           color:[UIColor systemBlueColor]
+                            text:@"已安装同名应用 · 将覆盖更新"
+                        spinning:NO];
         } else {
-            s.badgeLabel.text = @"已砸壳 · 准备就绪（免证书自签）";
-            s.badgeLabel.textColor = [UIColor systemGreenColor];
+            [s setStatusPillIcon:@"checkmark.shield.fill"
+                           color:[UIColor systemGreenColor]
+                            text:@"安全校验通过 · 准备安装"
+                        spinning:NO];
         }
 
+        [s setStagePreInstall];
+        s.promptLabel.text = exists ? @"是否要更新手机上的此应用？" : @"是否要安装此应用？";
+        s.promptLabel.textColor = [UIColor labelColor];
+
+        s.deleteRow.hidden = !s.canDeleteSource;
+        s.rowSeparator.hidden = (s.deleteRow.hidden || s.fpdecRow.hidden);
+        s.optionsCard.hidden = (s.deleteRow.hidden && s.fpdecRow.hidden);
+
         UIButtonConfiguration *cfg = [s.primaryButton.configuration copy];
-        cfg.title = exists ? @"更新安装" : @"立即安装";
+        cfg.title = exists ? @"更新" : @"安装";
+        cfg.baseBackgroundColor = [UIColor systemBlueColor];
         s.primaryButton.configuration = cfg;
+        s.primaryButton.hidden = NO;
         s.primaryButton.enabled = YES;
     }];
-}
-
-- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
-    (void)presentationController;
-    BOOL done = self.installSucceeded;
-    [self cleanupTempFilesAndScope];
-    if (self.onDidFinishInstall) {
-        void (^cb)(BOOL) = self.onDidFinishInstall;
-        self.onDidFinishInstall = nil;
-        cb(done);
-    }
 }
 
 - (void)onCancelTap {
@@ -691,17 +1101,23 @@ static void rwOpenBundleID(NSString *bundleID) {
 
     if (self.installing) return;
     self.installing = YES;
-    self.modalInPresentation = YES;
+    self.topCloseButton.enabled = NO;
+    self.topCloseButton.alpha = 0.35;
+    self.topInfoButton.hidden = YES;
     self.cancelButton.enabled = NO;
     self.primaryButton.enabled = NO;
     self.fpdecSwitch.enabled = NO;
     self.deleteSourceSwitch.enabled = NO;
 
-    self.progressBar.hidden = NO;
-    self.progressBar.progress = 0.03f;
-    self.statusLabel.hidden = NO;
-    self.statusLabel.textColor = [UIColor secondaryLabelColor];
-    self.statusLabel.text = @"正在启动安装助手...";
+    UIButtonConfiguration *busyCfg = [self.primaryButton.configuration copy];
+    busyCfg.title = @"正在安装...";
+    self.primaryButton.configuration = busyCfg;
+
+    self.percentLabel.text = @"0%";
+    self.stageLabel.text = @"正在启动安装程序...";
+    [self updateProgressFraction:0.03f];
+    [self setStatusPillIcon:@"" color:[UIColor secondaryLabelColor] text:@"正在安装应用..." spinning:YES];
+    [self setStageInstalling];
 
     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:@"install", self.ipaPath, nil];
     if (!self.fpdecRow.hidden && self.fpdecSwitch.on) {
@@ -716,36 +1132,60 @@ static void rwOpenBundleID(NSString *bundleID) {
                           onProgress:^(int pct, NSString *message) {
         __strong typeof(weakSelf) s = weakSelf;
         if (s == nil) return;
-        [s.progressBar setProgress:(float)pct / 100.0f animated:YES];
-        s.statusLabel.text = [NSString stringWithFormat:@"%@ (%d%%)", message, pct];
+        int clampedPct = (pct < 0) ? 0 : ((pct > 100) ? 100 : pct);
+        s.percentLabel.text = [NSString stringWithFormat:@"%d%%", clampedPct];
+        if (message.length > 0) {
+            s.stageLabel.text = message;
+        }
+        [s updateProgressFraction:(float)clampedPct / 100.0f];
     }
                           completion:^(BOOL ok, NSDictionary *result, NSString *errCode, NSString *errMsg) {
         __strong typeof(weakSelf) s = weakSelf;
         if (s == nil) return;
         s.installing = NO;
-        s.modalInPresentation = NO;
+        s.topCloseButton.enabled = YES;
+        s.topCloseButton.alpha = 1.0;
         s.cancelButton.enabled = YES;
+
+        [s setStageResult];
+        UIImageSymbolConfiguration *resSym = [UIImageSymbolConfiguration configurationWithPointSize:54.0 weight:UIFontWeightMedium];
 
         if (ok) {
             s.installSucceeded = YES;
             s.installedBundleID = [result[@"bundle_id"] description] ?: s.inspectResult[@"bundle_id"];
-            [s.progressBar setProgress:1.0f animated:YES];
-            s.statusLabel.text = @"安装完成，已添加到桌面";
-            s.statusLabel.textColor = [UIColor systemGreenColor];
+            [s setStatusPillIcon:@"checkmark.circle.fill"
+                           color:[UIColor systemGreenColor]
+                            text:@"已完成签名并注册到桌面"
+                        spinning:NO];
+
+            s.resultIconView.image = [UIImage systemImageNamed:@"checkmark.circle.fill" withConfiguration:resSym];
+            s.resultIconView.tintColor = [UIColor systemGreenColor];
+            s.resultTitleLabel.text = @"安装完成";
+            s.resultSubtitleLabel.text = @"应用已成功添加到手机桌面";
 
             UIButtonConfiguration *cCfg = [s.cancelButton.configuration copy];
             cCfg.title = @"完成";
             s.cancelButton.configuration = cCfg;
 
             UIButtonConfiguration *pCfg = [s.primaryButton.configuration copy];
-            pCfg.title = @"打开应用";
+            pCfg.title = @"打开";
             pCfg.baseBackgroundColor = [UIColor systemGreenColor];
             s.primaryButton.configuration = pCfg;
-            s.primaryButton.enabled = (s.installedBundleID.length > 0);
+            BOOL canOpen = (s.installedBundleID.length > 0);
+            s.primaryButton.hidden = !canOpen;
+            s.primaryButton.enabled = canOpen;
         } else {
-            s.statusLabel.text = [NSString stringWithFormat:@"安装失败 (%@): %@",
-                errCode ?: @"ERR", errMsg ?: @"未知错误"];
-            s.statusLabel.textColor = [UIColor systemRedColor];
+            [s setStatusPillIcon:@"xmark.octagon.fill"
+                           color:[UIColor systemRedColor]
+                            text:@"安装未完成"
+                        spinning:NO];
+
+            s.resultIconView.image = [UIImage systemImageNamed:@"xmark.circle.fill" withConfiguration:resSym];
+            s.resultIconView.tintColor = [UIColor systemRedColor];
+            s.resultTitleLabel.text = @"安装失败";
+            s.resultSubtitleLabel.text = errCode.length
+                ? [NSString stringWithFormat:@"%@ (%@)", errMsg ?: @"安装过程中出现错误", errCode]
+                : (errMsg ?: @"安装过程中出现未知错误");
 
             UIButtonConfiguration *cCfg = [s.cancelButton.configuration copy];
             cCfg.title = @"关闭";
@@ -753,7 +1193,9 @@ static void rwOpenBundleID(NSString *bundleID) {
 
             UIButtonConfiguration *pCfg = [s.primaryButton.configuration copy];
             pCfg.title = @"重试";
+            pCfg.baseBackgroundColor = [UIColor systemBlueColor];
             s.primaryButton.configuration = pCfg;
+            s.primaryButton.hidden = NO;
             s.primaryButton.enabled = YES;
             s.fpdecSwitch.enabled = YES;
             s.deleteSourceSwitch.enabled = YES;
@@ -823,6 +1265,7 @@ static void rwOpenBundleID(NSString *bundleID) {
 @property (nonatomic, strong) UILabel *storageLabel;
 @property (nonatomic, strong) UIProgressView *storageBar;
 @property (nonatomic, strong) NSMutableArray<NSURL *> *pendingURLs;
+@property (nonatomic, assign) BOOL suppressNextPresentAnimation;
 @end
 
 @implementation RWMainViewController
@@ -858,27 +1301,28 @@ static void rwOpenBundleID(NSString *bundleID) {
 }
 
 - (void)buildTableHeader {
-    UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 320.0, 148.0)];
+    UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 320.0, 146.0)];
 
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
     card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    card.layer.cornerRadius = 14.0;
+    card.layer.cornerRadius = 16.0;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
 
     self.storageLabel = [[UILabel alloc] init];
     self.storageLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.storageLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightMedium];
     self.storageLabel.textColor = [UIColor secondaryLabelColor];
-    self.storageLabel.text = @"/private/var 可用空间：读取中...";
+    self.storageLabel.text = @"手机可用空间：读取中...";
 
     self.storageBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
     self.storageBar.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIButtonConfiguration *pickCfg = [UIButtonConfiguration filledButtonConfiguration];
+    UIButtonConfiguration *pickCfg = rwApplySemiboldTitleFont([UIButtonConfiguration filledButtonConfiguration], 16.0);
     pickCfg.title = @"选择 IPA 文件安装";
     pickCfg.image = [UIImage systemImageNamed:@"plus.app.fill"];
     pickCfg.imagePadding = 8.0;
-    pickCfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+    pickCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     UIButton *pickBtn = [UIButton buttonWithConfiguration:pickCfg primaryAction:nil];
     pickBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [pickBtn addTarget:self action:@selector(onPickIPATapped) forControlEvents:UIControlEventTouchUpInside];
@@ -932,7 +1376,7 @@ static void rwOpenBundleID(NSString *bundleID) {
         s.storageBar.progress = ratio;
         s.storageBar.progressTintColor = (s.diskFree < 512ULL * 1024ULL * 1024ULL)
             ? [UIColor systemOrangeColor] : [UIColor systemBlueColor];
-        s.storageLabel.text = [NSString stringWithFormat:@"/private/var 可用 %@ / 共 %@",
+        s.storageLabel.text = [NSString stringWithFormat:@"手机可用空间 %@ / 共 %@",
             rwFormatBytes(s.diskFree), rwFormatBytes(s.diskTotal)];
 
         NSArray *list = [result[@"apps"] isKindOfClass:[NSArray class]] ? result[@"apps"] : @[];
@@ -963,6 +1407,7 @@ static void rwOpenBundleID(NSString *bundleID) {
     NSURL *url = urls.firstObject;
     if (url == nil) return;
 
+    self.suppressNextPresentAnimation = NO;
     [self.pendingURLs addObject:url];
     id<UIViewControllerTransitionCoordinator> tc = controller.transitionCoordinator;
     if (tc != nil) {
@@ -984,9 +1429,13 @@ static void rwOpenBundleID(NSString *bundleID) {
     });
 }
 
-- (void)enqueueIncomingIPAURL:(NSURL *)url {
-    if (url == nil) return;
-    [self.pendingURLs addObject:url];
+- (void)enqueueIncomingIPAURL:(NSURL *)url immediate:(BOOL)immediate {
+    NSURL *resolved = rwResolveIncomingURL(url);
+    if (resolved == nil) return;
+    if (immediate) {
+        self.suppressNextPresentAnimation = YES;
+    }
+    [self.pendingURLs addObject:resolved];
     [self drainPendingURLIfIdle];
 }
 
@@ -996,16 +1445,19 @@ static void rwOpenBundleID(NSString *bundleID) {
 
     NSURL *url = self.pendingURLs.firstObject;
     [self.pendingURLs removeObjectAtIndex:0];
+    BOOL animatePresent = !self.suppressNextPresentAnimation;
+    self.suppressNextPresentAnimation = NO;
 
     BOOL scoped = [url startAccessingSecurityScopedResource];
     NSURL *scopedHandle = scoped ? url : nil;
     NSString *directPath = url.isFileURL ? url.path : nil;
 
     if (directPath.length > 0 && access([directPath fileSystemRepresentation], R_OK) == 0) {
-        [self presentInstallSheetWithPath:directPath
-                          tempCleanupPath:nil
-                        securityScopedURL:scopedHandle
-                          canDeleteSource:YES];
+        [self presentFullScreenInstallerWithPath:directPath
+                                 tempCleanupPath:nil
+                               securityScopedURL:scopedHandle
+                                 canDeleteSource:YES
+                                        animated:animatePresent];
         return;
     }
 
@@ -1028,14 +1480,15 @@ static void rwOpenBundleID(NSString *bundleID) {
 
         dispatch_async(dispatch_get_main_queue(), ^{
             if (copiedPath.length > 0) {
-                [self presentInstallSheetWithPath:copiedPath
-                                  tempCleanupPath:copiedPath
-                                securityScopedURL:scopedHandle
-                                  canDeleteSource:NO];
+                [self presentFullScreenInstallerWithPath:copiedPath
+                                         tempCleanupPath:copiedPath
+                                       securityScopedURL:scopedHandle
+                                         canDeleteSource:NO
+                                                animated:animatePresent];
             } else {
                 if (scopedHandle != nil) [scopedHandle stopAccessingSecurityScopedResource];
                 NSString *reason = copyErr.localizedDescription ?: coordErr.localizedDescription ?: @"无法访问选中的文件";
-                UIAlertController *al = [UIAlertController alertControllerWithTitle:@"无法读取 IPA"
+                UIAlertController *al = [UIAlertController alertControllerWithTitle:@"无法读取安装包"
                                                                             message:reason
                                                                      preferredStyle:UIAlertControllerStyleAlert];
                 [al addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
@@ -1046,17 +1499,19 @@ static void rwOpenBundleID(NSString *bundleID) {
     });
 }
 
-- (void)presentInstallSheetWithPath:(NSString *)ipaPath
-                    tempCleanupPath:(NSString *)tempPath
-                  securityScopedURL:(NSURL *)scopedURL
-                    canDeleteSource:(BOOL)canDelete {
-    RWInstallSheetViewController *sheet = [[RWInstallSheetViewController alloc] init];
-    sheet.ipaPath = ipaPath;
-    sheet.tempCleanupPath = tempPath;
-    sheet.securityScopedURL = scopedURL;
-    sheet.canDeleteSource = canDelete;
+- (void)presentFullScreenInstallerWithPath:(NSString *)ipaPath
+                           tempCleanupPath:(NSString *)tempPath
+                         securityScopedURL:(NSURL *)scopedURL
+                           canDeleteSource:(BOOL)canDelete
+                                  animated:(BOOL)animated {
+    RWFullScreenInstallerViewController *vc = [[RWFullScreenInstallerViewController alloc] init];
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    vc.ipaPath = ipaPath;
+    vc.tempCleanupPath = tempPath;
+    vc.securityScopedURL = scopedURL;
+    vc.canDeleteSource = canDelete;
     __weak typeof(self) weakSelf = self;
-    sheet.onDidFinishInstall = ^(BOOL installed) {
+    vc.onDidFinishInstall = ^(BOOL installed) {
         __strong typeof(weakSelf) s = weakSelf;
         if (s == nil) return;
         if (installed) {
@@ -1064,7 +1519,7 @@ static void rwOpenBundleID(NSString *bundleID) {
         }
         [s drainPendingURLIfIdle];
     };
-    [self presentViewController:sheet animated:YES completion:nil];
+    [self presentViewController:vc animated:animated completion:nil];
 }
 
 /* ---- UITableViewDataSource & Delegate ---- */
@@ -1084,8 +1539,8 @@ static void rwOpenBundleID(NSString *bundleID) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 0) return @"已安装应用 (/var/jb/Applications)";
-    return @"快捷安装说明";
+    if (section == 0) return @"已安装的应用";
+    return @"使用说明";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1118,7 +1573,7 @@ static void rwOpenBundleID(NSString *bundleID) {
 
     UITableViewCell *tip = [tableView dequeueReusableCellWithIdentifier:@"TipCell" forIndexPath:indexPath];
     UIListContentConfiguration *cfg = [tip defaultContentConfiguration];
-    cfg.text = @"在 Safari 下载或在「文件」App 中直接点击任意 .ipa 文件，即可直接唤起安装界面。请优先使用已砸壳包，并注意 /private/var 剩余容量（共 5.5 GiB）。";
+    cfg.text = @"在 Safari 浏览器或「文件」中直接点击 .ipa 安装包，即可全屏进入应用安装界面。点击已安装应用可直接打开，左滑可卸载或重签。";
     cfg.textProperties.numberOfLines = 0;
     cfg.textProperties.font = [UIFont systemFontOfSize:13.0];
     cfg.textProperties.color = [UIColor secondaryLabelColor];
@@ -1173,7 +1628,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)confirmUninstallAppDir:(NSString *)appDir displayName:(NSString *)displayName {
     UIAlertController *al = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:@"卸载「%@」？", displayName]
-                         message:[NSString stringWithFormat:@"将从 /var/jb/Applications 删除 %@ 并注销桌面图标。", appDir]
+                         message:[NSString stringWithFormat:@"将从手机移除 %@ 并删除桌面图标。", displayName]
                   preferredStyle:UIAlertControllerStyleAlert];
     [al addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [al addAction:[UIAlertAction actionWithTitle:@"卸载" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *act) {
@@ -1200,7 +1655,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
                           completion:^(BOOL ok, __unused NSDictionary *res, NSString *code, NSString *msg) {
         UIAlertController *al = [UIAlertController
             alertControllerWithTitle:ok ? @"重签完成" : @"重签失败"
-                             message:ok ? [NSString stringWithFormat:@"已重新自签「%@」", displayName]
+                             message:ok ? [NSString stringWithFormat:@"已重新签名「%@」", displayName]
                                         : [NSString stringWithFormat:@"%@: %@", code ?: @"", msg ?: @""]
                       preferredStyle:UIAlertControllerStyleAlert];
         [al addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
@@ -1232,7 +1687,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
 
     for (UIOpenURLContext *ctx in connectionOptions.URLContexts) {
         if (ctx.URL != nil) {
-            [self.mainVC enqueueIncomingIPAURL:ctx.URL];
+            [self.mainVC enqueueIncomingIPAURL:ctx.URL immediate:YES];
         }
     }
 }
@@ -1241,7 +1696,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)scene;
     for (UIOpenURLContext *ctx in URLContexts) {
         if (ctx.URL != nil) {
-            [self.mainVC enqueueIncomingIPAURL:ctx.URL];
+            [self.mainVC enqueueIncomingIPAURL:ctx.URL immediate:NO];
         }
     }
 }

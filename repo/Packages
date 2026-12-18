@@ -16,3 +16,21 @@ SHA256: d902f296a9f8d61f74c2cf5805e1ae3e33d83fdfe4bdb6e168ff4b5e31ef02f8
 SHA512: 0eba46737ee72333876da4eb398a920f7edcad33a8cb4d2f40f1e5d35148f0efb5c0b6c22236d853dc31ed635fe3551903d793257b6b6b4ac3ac66ca2d5a430b
 Icon: https://raw.githubusercontent.com/chashaochang/redwood-ipa-installer/main/repo/CydiaIcon.png
 
+Package: com.redwood.ipainstaller
+Name: IPA 安装器 (RedwoodIPAInstaller)
+Version: 1.1.0
+Architecture: iphoneos-arm64
+Description: 原生 iOS 26 IPA 安装器，支持 Safari/文件直接点击 .ipa 安装、文件选择、本地 ldid 自签与已装应用管理。
+Maintainer: NX789J-iOS26
+Author: NX789J-iOS26
+Section: Utilities
+Depends: ldid, uikittools
+Installed-Size: 328
+Filename: debs/com.redwood.ipainstaller_1.1.0_iphoneos-arm64.deb
+Size: 112548
+MD5sum: 3141222de446506de0403c0741cb25aa
+SHA1: 83f90e67db9f89be0d3b15d7fa494505de9e48fb
+SHA256: 98f0c44b5325a612251a6c1f3c6198cbbc570df4dbfffcc80a9c5cecd92cb09e
+SHA512: 1d7c0793d5b235f3b7529fccbe00286dfda97968ddf7adbb5fa4694fb2e6ef36875b82c546f9b3a74ff83d7ac9b4b6f6c570ef3da6cdb0fe13fbea58f2d5b56c
+Icon: https://raw.githubusercontent.com/chashaochang/redwood-ipa-installer/main/repo/CydiaIcon.png
+

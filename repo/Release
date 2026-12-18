@@ -6,24 +6,24 @@ Codename: redwood
 Architectures: iphoneos-arm64
 Components: main
 Description: NX789J iOS 26 原生 IPA 安装器软件源
-Date: Fri, 18 Dec 2026 11:48:08 +0000
+Date: Fri, 18 Dec 2026 17:16:07 +0000
 MD5Sum:
- 222b91819a54172303dd76b275455a77              854 Packages
- 3ec517d50f31569d0717e09bb5966bd5              639 Packages.gz
- 502aac47d2badcb48eb2d53aeaa10ea8              701 Packages.bz2
- a3353810509a1e62742a8c2b0ee48f2f              676 Packages.xz
+ ff9c68942311c86f77d7ec8fe8789778             1709 Packages
+ 26ba05387cc8f62c7a2c393697e16d8f              842 Packages.gz
+ 98b3d7fd0f0ecebeb0f9e7f5670537a1              984 Packages.bz2
+ f57000e2e62278e34644c9116f5b0435              856 Packages.xz
 SHA1:
- 48446f4e82b3d85dd1dcfbd81bccf25122aa1fcd              854 Packages
- 396b24ea75ae7613cdedbf68ef3e3dbd7f89df6c              639 Packages.gz
- 0e9a4862dad3751be6faef82f2b48b26f88b60a3              701 Packages.bz2
- 921acf3e5d0386dc0818f685677182a05440f3da              676 Packages.xz
+ 2552d88ef308e9a2aa5d9e778340a99b1579884f             1709 Packages
+ 7fb3b1fdcd81ed5202e0ec1d4b52585028889ff2              842 Packages.gz
+ 4763cb5cf77aa62cb13bae9eaec641cc54c626f4              984 Packages.bz2
+ 32ef416b382f2992da43ac241382e10c14733b83              856 Packages.xz
 SHA256:
- 7a0723b74c06f842f40bf3a76c277d15da10f8c5a8bf3d00418789d4f30aee35              854 Packages
- 606c8a1fdfe0e29dc212342f9921909a5d72d9b9ef0fd6243123358468d7111f              639 Packages.gz
- 4ea2fc915071ec033a2eac479ead690f8a47a16ab08a0b0de50e9b24636e5264              701 Packages.bz2
- 66f05b2f811af5822c92af8df2a68601d20d4259f5829461f97ab53985d0b7fd              676 Packages.xz
+ c641fe8025d4998e61ad4c2e85fbab827275853a541020cffd5378125f6e2fc6             1709 Packages
+ 0f4e4f2db50d8d4b1dfa8351d7014b54e6e92deb0a78d3b88e7e28d32b60239c              842 Packages.gz
+ ecef142b1cfea5c3c6346119f2811dcc4bcb71546c6bd249b79eea176976712d              984 Packages.bz2
+ 76b37742379f1b4e1837388750b154faad157bb50dbf74ea6656ef6933ec3994              856 Packages.xz
 SHA512:
- 05ccfc4f0c81c95406de3199f16c18953f184c307e69a25098d8f451b8d91c1135250b9bf940c7684036753653e383fe3ea01723b041997dc5a3fbe926d61f21              854 Packages
- 6f836d189cfeb46681164b8b95d355a14a6345b541750eda14d13e417f12f08f5d1dd81748161d36dc4724861d63607559bb94a2b6926cfb86645844b853d621              639 Packages.gz
- 14462db6d212c1d104d46c45a39e1846568b26e247ddff95e36f8af8bdba4ea5c1144cd50ec4856fbeebc6a752287b3e24ee913951ed78613ce67520e39e3da5              701 Packages.bz2
- 01c3bc4474c0989cf75ede2078fb4ac1dad1494417c7600504dca5bfd5da9e55dbc4c1a71c67dec4e43cfab2cd12bd7cc3cc0f15c13d8836a79bc0d573dd44ee              676 Packages.xz
+ f0419b2762884c5a68ee38fc949a849432f3f5de07a7062bc4f5a6aa0fd5696d82146a31fcf3fdf44a63846cd0de19115b41d896aa63a1d127bb51f2e00f2fe5             1709 Packages
+ fb60710f53a0b37bd237eeb7e7d69d1568b8e10e10566d2a5b36f330674e43466d006b30cb9a00b9fc1f3bf2723fba6165f2cc24e1696c8bea1d414cc976eec5              842 Packages.gz
+ 79771e4a584bfd70882c487e5a285dcf9491e810f0159e81c512d19be2dc209380e9732672c0bfd5789d6d32bdbb0408b01314c5854505721e91b61c0f104e26              984 Packages.bz2
+ 5313c969c37f547439b288e535118028f7ff4bed5c965d9dee7b6e583d5dd3261165cb403a790bb2967cdf42bf4842b88ece250c24284fa273a4eccfbaf6dff6              856 Packages.xz
