@@ -1,0 +1,29 @@
+Origin: Redwood IPA Installer
+Label: Redwood IPA Installer
+Suite: stable
+Version: 1.0
+Codename: redwood
+Architectures: iphoneos-arm64
+Components: main
+Description: NX789J iOS 26 原生 IPA 安装器软件源
+Date: Fri, 18 Dec 2026 11:48:08 +0000
+MD5Sum:
+ 222b91819a54172303dd76b275455a77              854 Packages
+ 3ec517d50f31569d0717e09bb5966bd5              639 Packages.gz
+ 502aac47d2badcb48eb2d53aeaa10ea8              701 Packages.bz2
+ a3353810509a1e62742a8c2b0ee48f2f              676 Packages.xz
+SHA1:
+ 48446f4e82b3d85dd1dcfbd81bccf25122aa1fcd              854 Packages
+ 396b24ea75ae7613cdedbf68ef3e3dbd7f89df6c              639 Packages.gz
+ 0e9a4862dad3751be6faef82f2b48b26f88b60a3              701 Packages.bz2
+ 921acf3e5d0386dc0818f685677182a05440f3da              676 Packages.xz
+SHA256:
+ 7a0723b74c06f842f40bf3a76c277d15da10f8c5a8bf3d00418789d4f30aee35              854 Packages
+ 606c8a1fdfe0e29dc212342f9921909a5d72d9b9ef0fd6243123358468d7111f              639 Packages.gz
+ 4ea2fc915071ec033a2eac479ead690f8a47a16ab08a0b0de50e9b24636e5264              701 Packages.bz2
+ 66f05b2f811af5822c92af8df2a68601d20d4259f5829461f97ab53985d0b7fd              676 Packages.xz
+SHA512:
+ 05ccfc4f0c81c95406de3199f16c18953f184c307e69a25098d8f451b8d91c1135250b9bf940c7684036753653e383fe3ea01723b041997dc5a3fbe926d61f21              854 Packages
+ 6f836d189cfeb46681164b8b95d355a14a6345b541750eda14d13e417f12f08f5d1dd81748161d36dc4724861d63607559bb94a2b6926cfb86645844b853d621              639 Packages.gz
+ 14462db6d212c1d104d46c45a39e1846568b26e247ddff95e36f8af8bdba4ea5c1144cd50ec4856fbeebc6a752287b3e24ee913951ed78613ce67520e39e3da5              701 Packages.bz2
+ 01c3bc4474c0989cf75ede2078fb4ac1dad1494417c7600504dca5bfd5da9e55dbc4c1a71c67dec4e43cfab2cd12bd7cc3cc0f15c13d8836a79bc0d573dd44ee              676 Packages.xz
