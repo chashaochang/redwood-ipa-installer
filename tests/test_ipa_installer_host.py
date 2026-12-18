@@ -350,9 +350,10 @@ def parse_helper_output(stdout: str) -> tuple[list[tuple[int, str]], dict | None
 def test_helper_e2e(cc_flags: list[str], td: Path) -> None:
     print("\n=== [Test 2] rw-ipainst-helper end-to-end sandbox tests ===")
     helper_bin = td / "rw-ipainst-helper"
+    extra_libs = ["-framework", "CoreFoundation"] if sys.platform == "darwin" else []
     subprocess.run(
         ["clang", *cc_flags, "-DRW_IPAINST_HOST_TEST", str(SRC_DIR / "rw_ipainst_helper.c"),
-         "-lz", "-o", str(helper_bin)],
+         *extra_libs, "-lz", "-o", str(helper_bin)],
         check=True,
     )
 

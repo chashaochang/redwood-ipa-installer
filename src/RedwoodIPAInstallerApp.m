@@ -291,7 +291,7 @@ static void rwOpenBundleID(NSString *bundleID) {
 
 /* ---- Android-Style Package Installer Confirmation Sheet ---- */
 
-@interface RWInstallSheetViewController : UIViewController <UIAdaptivePresentationControllerDelegate>
+@interface RWInstallSheetViewController : UIViewController <UISheetPresentationControllerDelegate>
 @property (nonatomic, copy) NSString *ipaPath;
 @property (nonatomic, copy) NSString *tempCleanupPath;
 @property (nonatomic, strong) NSURL *securityScopedURL;
@@ -691,7 +691,7 @@ static void rwOpenBundleID(NSString *bundleID) {
 
     if (self.installing) return;
     self.installing = YES;
-    self.isModalInPresentation = YES;
+    self.modalInPresentation = YES;
     self.cancelButton.enabled = NO;
     self.primaryButton.enabled = NO;
     self.fpdecSwitch.enabled = NO;
@@ -723,7 +723,7 @@ static void rwOpenBundleID(NSString *bundleID) {
         __strong typeof(weakSelf) s = weakSelf;
         if (s == nil) return;
         s.installing = NO;
-        s.isModalInPresentation = NO;
+        s.modalInPresentation = NO;
         s.cancelButton.enabled = YES;
 
         if (ok) {
