@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Build and real-sign RedwoodIPAInstaller.app + .deb + .tar.gz inside `loh` Linux host.
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.2.0}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -73,6 +73,7 @@ echo "=== [3/5] Compiling rw-ipainst-helper (arm64, -Werror) ==="
     -Wall -Wextra -Werror \
     -I"$REPO_ROOT/src" \
     -framework CoreFoundation \
+    -lobjc \
     -lz \
     "$REPO_ROOT/src/rw_ipainst_helper.c" \
     -o "$APP_DIR/rw-ipainst-helper"

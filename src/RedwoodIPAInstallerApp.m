@@ -105,6 +105,32 @@ static void rwOpenBundleID(NSString *bundleID) {
     }
 }
 
+static void rwSuspendApp(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    SEL sSuspend = sel_registerName("suspend");
+    if ([app respondsToSelector:sSuspend]) {
+        ((void (*)(id, SEL))objc_msgSend)(app, sSuspend);
+    }
+}
+
+static NSString *rwExtractSourceBundleID(NSURL *rawURL, UISceneOpenURLOptions *options) {
+    NSString *selfBID = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.redwood.RedwoodIPAInstaller";
+    NSString *src = options.sourceApplication;
+    if (src.length == 0 && rawURL != nil && [rawURL.scheme.lowercaseString isEqualToString:@"rwipainst"]) {
+        NSURLComponents *comp = [NSURLComponents componentsWithURL:rawURL resolvingAgainstBaseURL:NO];
+        for (NSURLQueryItem *item in comp.queryItems) {
+            if ([item.name isEqualToString:@"source"] && item.value.length > 0) {
+                src = item.value;
+                break;
+            }
+        }
+    }
+    if (src.length == 0 || [src isEqualToString:selfBID]) {
+        return nil;
+    }
+    return src;
+}
+
 static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cfg, CGFloat size) {
     cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
         NSMutableDictionary<NSAttributedStringKey, id> *out = [incoming mutableCopy] ?: [NSMutableDictionary dictionary];
@@ -317,14 +343,17 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
 /* ---- HarmonyOS / Android-Style Full-Screen Package Installer ---- */
 
 @interface RWFullScreenInstallerViewController : UIViewController
+@property (nonatomic, strong) NSURL *incomingURL;
 @property (nonatomic, copy) NSString *ipaPath;
 @property (nonatomic, copy) NSString *tempCleanupPath;
 @property (nonatomic, strong) NSURL *securityScopedURL;
 @property (nonatomic, assign) BOOL canDeleteSource;
+@property (nonatomic, assign) BOOL standaloneMode;
+@property (nonatomic, copy) NSString *sourceBundleID;
+@property (nonatomic, assign) BOOL shouldResetOnBackground;
 @property (nonatomic, copy) void (^onDidFinishInstall)(BOOL installed);
 
 /* Top bar */
-@property (nonatomic, strong) UIButton *topCloseButton;
 @property (nonatomic, strong) UILabel *topTitleLabel;
 @property (nonatomic, strong) UIButton *topInfoButton;
 
@@ -401,7 +430,81 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.modalInPresentation = YES;
     [self buildUI];
-    [self startInspect];
+    if (self.ipaPath.length > 0) {
+        [self startInspect];
+    } else if (self.incomingURL != nil) {
+        [self resolveIncomingURLAndInspect];
+    } else {
+        self.titleLabel.text = @"无法安装此应用";
+        self.subtitleLabel.text = @"未收到安装包路径";
+        [self showBlockedResultWithPill:@"缺少安装包"
+                                title:@"无法读取安装包"
+                             subtitle:@"未能找到要安装的 .ipa 文件。"];
+    }
+}
+
+- (void)resolveIncomingURLAndInspect {
+    NSURL *url = self.incomingURL;
+    self.incomingURL = nil;
+    if (url == nil) return;
+
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    if (scoped) {
+        self.securityScopedURL = url;
+    }
+    NSString *directPath = url.isFileURL ? url.path : nil;
+    if (directPath.length > 0 && access([directPath fileSystemRepresentation], R_OK) == 0) {
+        self.ipaPath = directPath;
+        self.canDeleteSource = YES;
+        self.titleLabel.text = [[directPath lastPathComponent] stringByDeletingPathExtension] ?: @"正在读取应用";
+        [self startInspect];
+        return;
+    }
+
+    self.titleLabel.text = [[url lastPathComponent] stringByDeletingPathExtension] ?: @"正在读取应用";
+    self.subtitleLabel.text = @"正在读取安装包文件...";
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *coordErr = nil;
+        __block NSString *copiedPath = nil;
+        __block NSError *copyErr = nil;
+        NSFileCoordinator *coord = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        [coord coordinateReadingItemAtURL:url
+                                  options:NSFileCoordinatorReadingWithoutChanges
+                                    error:&coordErr
+                               byAccessor:^(NSURL *newURL) {
+            NSString *dst = [NSString stringWithFormat:@"/private/var/tmp/rw_ipainst_in_%d_%u.ipa",
+                (int)getpid(), arc4random()];
+            if ([[NSFileManager defaultManager] copyItemAtURL:newURL toURL:[NSURL fileURLWithPath:dst] error:&copyErr]) {
+                copiedPath = dst;
+            }
+        }];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s == nil) {
+                if (copiedPath.length > 0) {
+                    [[NSFileManager defaultManager] removeItemAtPath:copiedPath error:nil];
+                }
+                return;
+            }
+            if (copiedPath.length > 0) {
+                s.ipaPath = copiedPath;
+                s.tempCleanupPath = copiedPath;
+                s.canDeleteSource = NO;
+                [s startInspect];
+            } else {
+                [s cleanupTempFilesAndScope];
+                NSString *reason = copyErr.localizedDescription ?: coordErr.localizedDescription ?: @"无法访问选中的文件";
+                s.titleLabel.text = @"无法安装此应用";
+                s.subtitleLabel.text = [url lastPathComponent] ?: @"安装包不可读";
+                [s showBlockedResultWithPill:@"无法读取文件"
+                                       title:@"无法读取安装包"
+                                    subtitle:reason];
+            }
+        });
+    });
 }
 
 - (UIView *)makeSwitchRowWithTitle:(NSString *)title switchOut:(UISwitch * __strong *)swOut {
@@ -520,18 +623,9 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
 }
 
 - (void)buildUI {
-    /* 1. Minimal Top Bar */
+    /* 1. Minimal Top Bar (no redundant top-left close button) */
     UIView *topBar = [[UIView alloc] init];
     topBar.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UIImageSymbolConfiguration *closeSym = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIFontWeightBold];
-    UIButtonConfiguration *closeCfg = [UIButtonConfiguration grayButtonConfiguration];
-    closeCfg.image = [UIImage systemImageNamed:@"xmark" withConfiguration:closeSym];
-    closeCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    closeCfg.baseForegroundColor = [UIColor labelColor];
-    self.topCloseButton = [UIButton buttonWithConfiguration:closeCfg primaryAction:nil];
-    self.topCloseButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.topCloseButton addTarget:self action:@selector(onCancelTap) forControlEvents:UIControlEventTouchUpInside];
 
     self.topTitleLabel = [[UILabel alloc] init];
     self.topTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -548,16 +642,10 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
     self.topInfoButton.hidden = YES;
     [self.topInfoButton addTarget:self action:@selector(onToggleDetailsTap) forControlEvents:UIControlEventTouchUpInside];
 
-    [topBar addSubview:self.topCloseButton];
     [topBar addSubview:self.topTitleLabel];
     [topBar addSubview:self.topInfoButton];
     [NSLayoutConstraint activateConstraints:@[
         [topBar.heightAnchor constraintEqualToConstant:48.0],
-
-        [self.topCloseButton.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor constant:16.0],
-        [self.topCloseButton.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
-        [self.topCloseButton.widthAnchor constraintEqualToConstant:34.0],
-        [self.topCloseButton.heightAnchor constraintEqualToConstant:34.0],
 
         [self.topInfoButton.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor constant:-16.0],
         [self.topInfoButton.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
@@ -566,7 +654,7 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
 
         [self.topTitleLabel.centerXAnchor constraintEqualToAnchor:topBar.centerXAnchor],
         [self.topTitleLabel.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
-        [self.topTitleLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.topCloseButton.trailingAnchor constant:8.0],
+        [self.topTitleLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:topBar.leadingAnchor constant:56.0],
         [self.topTitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.topInfoButton.leadingAnchor constant:-8.0],
     ]];
 
@@ -1073,6 +1161,15 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
     if (self.installing) return;
     BOOL done = self.installSucceeded;
     [self cleanupTempFilesAndScope];
+    if (self.standaloneMode) {
+        self.shouldResetOnBackground = YES;
+        if (self.sourceBundleID.length > 0) {
+            rwOpenBundleID(self.sourceBundleID);
+        } else {
+            rwSuspendApp();
+        }
+        return;
+    }
     void (^cb)(BOOL) = self.onDidFinishInstall;
     self.onDidFinishInstall = nil;
     [self dismissViewControllerAnimated:YES completion:^{
@@ -1084,25 +1181,20 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
 
 - (void)onPrimaryTap {
     if (self.installSucceeded) {
-        NSString *bid = self.installedBundleID;
+        NSString *bid = [self.installedBundleID copy];
         [self cleanupTempFilesAndScope];
-        void (^cb)(BOOL) = self.onDidFinishInstall;
-        self.onDidFinishInstall = nil;
-        [self dismissViewControllerAnimated:YES completion:^{
-            if (cb) {
-                cb(YES);
-            }
-            if (bid.length > 0) {
-                rwOpenBundleID(bid);
-            }
-        }];
+        self.shouldResetOnBackground = YES;
+        /* Launch installed app directly WITHOUT dismissing to prevent flashing the installer homepage */
+        if (bid.length > 0) {
+            rwOpenBundleID(bid);
+        } else if (self.standaloneMode) {
+            rwSuspendApp();
+        }
         return;
     }
 
     if (self.installing) return;
     self.installing = YES;
-    self.topCloseButton.enabled = NO;
-    self.topCloseButton.alpha = 0.35;
     self.topInfoButton.hidden = YES;
     self.cancelButton.enabled = NO;
     self.primaryButton.enabled = NO;
@@ -1143,8 +1235,6 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
         __strong typeof(weakSelf) s = weakSelf;
         if (s == nil) return;
         s.installing = NO;
-        s.topCloseButton.enabled = YES;
-        s.topCloseButton.alpha = 1.0;
         s.cancelButton.enabled = YES;
 
         [s setStageResult];
@@ -1161,7 +1251,7 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
             s.resultIconView.image = [UIImage systemImageNamed:@"checkmark.circle.fill" withConfiguration:resSym];
             s.resultIconView.tintColor = [UIColor systemGreenColor];
             s.resultTitleLabel.text = @"安装完成";
-            s.resultSubtitleLabel.text = @"应用已成功添加到手机桌面";
+            s.resultSubtitleLabel.text = @"应用已添加到桌面，长按图标即可卸载";
 
             UIButtonConfiguration *cCfg = [s.cancelButton.configuration copy];
             cCfg.title = @"完成";
@@ -1211,6 +1301,7 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *detailLabel;
 @property (nonatomic, strong) UILabel *sizeLabel;
+@property (nonatomic, strong) UIButton *moreButton;
 @end
 
 @implementation RWInstalledAppCell
@@ -1233,9 +1324,19 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
         self.sizeLabel.textColor = [UIColor tertiaryLabelColor];
         [self.sizeLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
+        UIImageSymbolConfiguration *moreSym = [UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIFontWeightRegular];
+        UIButtonConfiguration *moreCfg = [UIButtonConfiguration plainButtonConfiguration];
+        moreCfg.image = [UIImage systemImageNamed:@"ellipsis.circle" withConfiguration:moreSym];
+        moreCfg.baseForegroundColor = [UIColor secondaryLabelColor];
+        moreCfg.contentInsets = NSDirectionalEdgeInsetsZero;
+        self.moreButton = [UIButton buttonWithConfiguration:moreCfg primaryAction:nil];
+        self.moreButton.translatesAutoresizingMaskIntoConstraints = NO;
+        self.moreButton.showsMenuAsPrimaryAction = YES;
+
         [self.contentView addSubview:self.nameLabel];
         [self.contentView addSubview:self.detailLabel];
         [self.contentView addSubview:self.sizeLabel];
+        [self.contentView addSubview:self.moreButton];
 
         [NSLayoutConstraint activateConstraints:@[
             [self.nameLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:10.0],
@@ -1247,8 +1348,13 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
             [self.detailLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.sizeLabel.leadingAnchor constant:-10.0],
             [self.detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-10.0],
 
+            [self.moreButton.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [self.moreButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-12.0],
+            [self.moreButton.widthAnchor constraintEqualToConstant:34.0],
+            [self.moreButton.heightAnchor constraintEqualToConstant:34.0],
+
             [self.sizeLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [self.sizeLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
+            [self.sizeLabel.trailingAnchor constraintEqualToAnchor:self.moreButton.leadingAnchor constant:-6.0],
         ]];
     }
     return self;
@@ -1264,8 +1370,6 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
 @property (nonatomic, assign) uint64_t diskTotal;
 @property (nonatomic, strong) UILabel *storageLabel;
 @property (nonatomic, strong) UIProgressView *storageBar;
-@property (nonatomic, strong) NSMutableArray<NSURL *> *pendingURLs;
-@property (nonatomic, assign) BOOL suppressNextPresentAnimation;
 @end
 
 @implementation RWMainViewController
@@ -1274,7 +1378,6 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self != nil) {
         _apps = @[];
-        _pendingURLs = [NSMutableArray array];
     }
     return self;
 }
@@ -1293,11 +1396,6 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
 
     [self buildTableHeader];
     [self reloadInstalledApps];
-}
-
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    [self drainPendingURLIfIdle];
 }
 
 - (void)buildTableHeader {
@@ -1407,119 +1505,37 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
     NSURL *url = urls.firstObject;
     if (url == nil) return;
 
-    self.suppressNextPresentAnimation = NO;
-    [self.pendingURLs addObject:url];
+    __weak typeof(self) weakSelf = self;
+    void (^presentBlock)(void) = ^{
+        [weakSelf presentModalInstallerForURL:url];
+    };
     id<UIViewControllerTransitionCoordinator> tc = controller.transitionCoordinator;
     if (tc != nil) {
-        __weak typeof(self) weakSelf = self;
         [tc animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
-            [weakSelf drainPendingURLIfIdle];
+            presentBlock();
         }];
     } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self drainPendingURLIfIdle];
-        });
+        dispatch_async(dispatch_get_main_queue(), presentBlock);
     }
 }
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     (void)controller;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self drainPendingURLIfIdle];
-    });
 }
 
-- (void)enqueueIncomingIPAURL:(NSURL *)url immediate:(BOOL)immediate {
-    NSURL *resolved = rwResolveIncomingURL(url);
-    if (resolved == nil) return;
-    if (immediate) {
-        self.suppressNextPresentAnimation = YES;
-    }
-    [self.pendingURLs addObject:resolved];
-    [self drainPendingURLIfIdle];
-}
-
-- (void)drainPendingURLIfIdle {
-    if (self.pendingURLs.count == 0) return;
-    if (self.presentedViewController != nil || self.view.window == nil) return;
-
-    NSURL *url = self.pendingURLs.firstObject;
-    [self.pendingURLs removeObjectAtIndex:0];
-    BOOL animatePresent = !self.suppressNextPresentAnimation;
-    self.suppressNextPresentAnimation = NO;
-
-    BOOL scoped = [url startAccessingSecurityScopedResource];
-    NSURL *scopedHandle = scoped ? url : nil;
-    NSString *directPath = url.isFileURL ? url.path : nil;
-
-    if (directPath.length > 0 && access([directPath fileSystemRepresentation], R_OK) == 0) {
-        [self presentFullScreenInstallerWithPath:directPath
-                                 tempCleanupPath:nil
-                               securityScopedURL:scopedHandle
-                                 canDeleteSource:YES
-                                        animated:animatePresent];
-        return;
-    }
-
-    /* Fallback for FileProvider / sandboxed external URLs: coordinate copy to /private/var/tmp */
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSError *coordErr = nil;
-        __block NSString *copiedPath = nil;
-        __block NSError *copyErr = nil;
-        NSFileCoordinator *coord = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
-        [coord coordinateReadingItemAtURL:url
-                                  options:NSFileCoordinatorReadingWithoutChanges
-                                    error:&coordErr
-                               byAccessor:^(NSURL *newURL) {
-            NSString *dst = [NSString stringWithFormat:@"/private/var/tmp/rw_ipainst_in_%d_%u.ipa",
-                (int)getpid(), arc4random()];
-            if ([[NSFileManager defaultManager] copyItemAtURL:newURL toURL:[NSURL fileURLWithPath:dst] error:&copyErr]) {
-                copiedPath = dst;
-            }
-        }];
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (copiedPath.length > 0) {
-                [self presentFullScreenInstallerWithPath:copiedPath
-                                         tempCleanupPath:copiedPath
-                                       securityScopedURL:scopedHandle
-                                         canDeleteSource:NO
-                                                animated:animatePresent];
-            } else {
-                if (scopedHandle != nil) [scopedHandle stopAccessingSecurityScopedResource];
-                NSString *reason = copyErr.localizedDescription ?: coordErr.localizedDescription ?: @"无法访问选中的文件";
-                UIAlertController *al = [UIAlertController alertControllerWithTitle:@"无法读取安装包"
-                                                                            message:reason
-                                                                     preferredStyle:UIAlertControllerStyleAlert];
-                [al addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-                [self presentViewController:al animated:YES completion:nil];
-                [self drainPendingURLIfIdle];
-            }
-        });
-    });
-}
-
-- (void)presentFullScreenInstallerWithPath:(NSString *)ipaPath
-                           tempCleanupPath:(NSString *)tempPath
-                         securityScopedURL:(NSURL *)scopedURL
-                           canDeleteSource:(BOOL)canDelete
-                                  animated:(BOOL)animated {
+- (void)presentModalInstallerForURL:(NSURL *)url {
+    if (url == nil || self.presentedViewController != nil) return;
     RWFullScreenInstallerViewController *vc = [[RWFullScreenInstallerViewController alloc] init];
     vc.modalPresentationStyle = UIModalPresentationFullScreen;
-    vc.ipaPath = ipaPath;
-    vc.tempCleanupPath = tempPath;
-    vc.securityScopedURL = scopedURL;
-    vc.canDeleteSource = canDelete;
+    vc.standaloneMode = NO;
+    vc.incomingURL = url;
     __weak typeof(self) weakSelf = self;
     vc.onDidFinishInstall = ^(BOOL installed) {
-        __strong typeof(weakSelf) s = weakSelf;
-        if (s == nil) return;
         if (installed) {
-            [s reloadInstalledApps];
+            [weakSelf reloadInstalledApps];
         }
-        [s drainPendingURLIfIdle];
     };
-    [self presentViewController:vc animated:animated completion:nil];
+    [self presentViewController:vc animated:YES completion:nil];
 }
 
 /* ---- UITableViewDataSource & Delegate ---- */
@@ -1556,6 +1572,7 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
         }
         NSDictionary *app = self.apps[(NSUInteger)indexPath.row];
         RWInstalledAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AppCell" forIndexPath:indexPath];
+        NSString *appDir = [app[@"app_dir"] description] ?: @"";
         NSString *name = [app[@"display_name"] description] ?: @"";
         NSString *ver = [app[@"version"] description] ?: @"";
         NSString *bid = [app[@"bundle_id"] description] ?: @"";
@@ -1568,12 +1585,40 @@ static UIButtonConfiguration *rwApplySemiboldTitleFont(UIButtonConfiguration *cf
             (ver.length && bid.length) ? @" · " : @"",
             bid];
         cell.sizeLabel.text = rwFormatBytes(sz);
+
+        if (isProt || appDir.length == 0) {
+            cell.moreButton.hidden = YES;
+            cell.moreButton.menu = nil;
+        } else {
+            cell.moreButton.hidden = NO;
+            __weak typeof(self) weakSelf = self;
+            UIAction *openAct = [UIAction actionWithTitle:@"打开"
+                                                    image:[UIImage systemImageNamed:@"arrow.up.forward.app"]
+                                               identifier:nil
+                                                  handler:^(__unused UIAction *action) {
+                if (bid.length > 0) rwOpenBundleID(bid);
+            }];
+            UIAction *resignAct = [UIAction actionWithTitle:@"重新签名"
+                                                      image:[UIImage systemImageNamed:@"signature"]
+                                                 identifier:nil
+                                                    handler:^(__unused UIAction *action) {
+                [weakSelf runResignAppDir:appDir displayName:name];
+            }];
+            UIAction *delAct = [UIAction actionWithTitle:@"卸载"
+                                                   image:[UIImage systemImageNamed:@"trash"]
+                                              identifier:nil
+                                                 handler:^(__unused UIAction *action) {
+                [weakSelf confirmUninstallAppDir:appDir displayName:name];
+            }];
+            delAct.attributes = UIMenuElementAttributesDestructive;
+            cell.moreButton.menu = [UIMenu menuWithTitle:@"" children:@[openAct, resignAct, delAct]];
+        }
         return cell;
     }
 
     UITableViewCell *tip = [tableView dequeueReusableCellWithIdentifier:@"TipCell" forIndexPath:indexPath];
     UIListContentConfiguration *cfg = [tip defaultContentConfiguration];
-    cfg.text = @"在 Safari 浏览器或「文件」中直接点击 .ipa 安装包，即可全屏进入应用安装界面。点击已安装应用可直接打开，左滑可卸载或重签。";
+    cfg.text = @"在 Safari 或「文件」中点击 .ipa 即可全屏安装。新装应用可直接长按桌面图标删除，也可在此点右侧「⋯」或左滑管理。";
     cfg.textProperties.numberOfLines = 0;
     cfg.textProperties.font = [UIFont systemFontOfSize:13.0];
     cfg.textProperties.color = [UIColor secondaryLabelColor];
@@ -1669,10 +1714,36 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
 
 @interface RedwoodIPASceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
+@property (nonatomic, strong) UINavigationController *mainNav;
 @property (nonatomic, strong) RWMainViewController *mainVC;
+@property (nonatomic, strong) RWFullScreenInstallerViewController *standaloneVC;
 @end
 
 @implementation RedwoodIPASceneDelegate
+
+- (void)ensureMainNav {
+    if (self.mainNav == nil) {
+        self.mainVC = [[RWMainViewController alloc] init];
+        self.mainNav = [[UINavigationController alloc] initWithRootViewController:self.mainVC];
+    }
+}
+
+- (void)showStandaloneInstallerForContext:(UIOpenURLContext *)ctx {
+    if (ctx == nil || ctx.URL == nil) return;
+    NSURL *resolved = rwResolveIncomingURL(ctx.URL);
+    if (resolved == nil) return;
+    NSString *srcBID = rwExtractSourceBundleID(ctx.URL, ctx.options);
+
+    if (self.standaloneVC != nil) {
+        [self.standaloneVC cleanupTempFilesAndScope];
+    }
+    RWFullScreenInstallerViewController *vc = [[RWFullScreenInstallerViewController alloc] init];
+    vc.standaloneMode = YES;
+    vc.incomingURL = resolved;
+    vc.sourceBundleID = srcBID;
+    self.standaloneVC = vc;
+    self.window.rootViewController = vc;
+}
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
     (void)session;
@@ -1680,23 +1751,42 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
 
     UIWindowScene *windowScene = (UIWindowScene *)scene;
     self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
-    self.mainVC = [[RWMainViewController alloc] init];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:self.mainVC];
-    self.window.rootViewController = nav;
-    [self.window makeKeyAndVisible];
 
-    for (UIOpenURLContext *ctx in connectionOptions.URLContexts) {
-        if (ctx.URL != nil) {
-            [self.mainVC enqueueIncomingIPAURL:ctx.URL immediate:YES];
-        }
+    UIOpenURLContext *initialCtx = connectionOptions.URLContexts.anyObject;
+    if (initialCtx != nil && initialCtx.URL != nil) {
+        /* Standalone external launch: never mount homepage behind the installer */
+        [self showStandaloneInstallerForContext:initialCtx];
+    } else {
+        [self ensureMainNav];
+        self.window.rootViewController = self.mainNav;
     }
+    [self.window makeKeyAndVisible];
 }
 
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
     (void)scene;
-    for (UIOpenURLContext *ctx in URLContexts) {
-        if (ctx.URL != nil) {
-            [self.mainVC enqueueIncomingIPAURL:ctx.URL immediate:NO];
+    if (self.standaloneVC != nil && self.standaloneVC.installing) return;
+    UIOpenURLContext *ctx = URLContexts.anyObject;
+    if (ctx != nil && ctx.URL != nil) {
+        [self showStandaloneInstallerForContext:ctx];
+    }
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    (void)scene;
+    if (self.standaloneVC != nil && !self.standaloneVC.installing && self.standaloneVC.shouldResetOnBackground) {
+        [self.standaloneVC cleanupTempFilesAndScope];
+        self.standaloneVC = nil;
+        [self ensureMainNav];
+        self.window.rootViewController = self.mainNav;
+        [self.mainVC reloadInstalledApps];
+    } else if (self.mainVC != nil &&
+               [self.mainVC.presentedViewController isKindOfClass:[RWFullScreenInstallerViewController class]]) {
+        RWFullScreenInstallerViewController *modal = (RWFullScreenInstallerViewController *)self.mainVC.presentedViewController;
+        if (!modal.installing && modal.shouldResetOnBackground) {
+            [modal cleanupTempFilesAndScope];
+            [self.mainVC dismissViewControllerAnimated:NO completion:nil];
+            [self.mainVC reloadInstalledApps];
         }
     }
 }

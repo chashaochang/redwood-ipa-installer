@@ -38,7 +38,7 @@ echo "=== [2/5] Compiling arm64e binaries (-Wall -Wextra -Werror) ==="
 
 "$CLANG" -arch arm64e -miphoneos-version-min=17.0 -isysroot "$SDK" \
     -std=gnu11 -O2 -fstack-protector-strong -Wall -Wextra -Werror \
-    -framework CoreFoundation -lz \
+    -framework CoreFoundation -lobjc -lz \
     "$ROOT/src/rw_ipainst_helper.c" \
     -o "$APP_DIR/rw-ipainst-helper"
 

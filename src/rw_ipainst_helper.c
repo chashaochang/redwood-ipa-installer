@@ -26,6 +26,8 @@
 
 #include "rw_ipa_core.h"
 
+#include <dlfcn.h>
+#include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -34,24 +36,30 @@
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#ifndef RW_IPAINST_HOST_TEST
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 #endif
 
 extern char **environ;
 
-#define RW_IPA_PROD_APPS_ROOT   "/var/jb/Applications"
-#define RW_IPA_PROD_META_ROOT   "/private/var/jb/var/lib/rw_ipainst"
-#define RW_IPA_PROD_TMP_ROOT    "/private/var/tmp"
-#define RW_IPA_PROD_LOG_PATH    "/private/var/tmp/rw_ipainst.log"
-#define RW_IPA_PROD_LDID_PATH   "/var/jb/usr/bin/ldid"
-#define RW_IPA_PROD_UICACHE     "/var/jb/usr/bin/uicache"
-#define RW_IPA_PROD_FPDEC       "/redwood/bin/redwood_fpdec"
-#define RW_IPA_PROD_DISK_PATH   "/private/var"
+#define RW_IPA_PROD_APPS_ROOT      "/var/jb/Applications"
+#define RW_IPA_PROD_USER_APPS_ROOT "/private/var/containers/Bundle/Application"
+#define RW_IPA_PROD_META_ROOT      "/private/var/jb/var/lib/rw_ipainst"
+#define RW_IPA_PROD_TMP_ROOT       "/private/var/tmp"
+#define RW_IPA_PROD_LOG_PATH       "/private/var/tmp/rw_ipainst.log"
+#define RW_IPA_PROD_LDID_PATH      "/var/jb/usr/bin/ldid"
+#define RW_IPA_PROD_UICACHE        "/var/jb/usr/bin/uicache"
+#define RW_IPA_PROD_FPDEC          "/redwood/bin/redwood_fpdec"
+#define RW_IPA_PROD_DISK_PATH      "/private/var"
 
 #define RW_IPAINST_SPAWN_TIMEOUT_MS 30000LL
 #define RW_IPAINST_LOG_MAX_BYTES    65536
 
 typedef struct {
 	const char *apps_root;
+	const char *user_apps_root;
 	const char *meta_root;
 	const char *tmp_root;
 	const char *log_path;
@@ -65,18 +73,21 @@ static rw_helper_cfg_t g_cfg;
 static volatile uint64_t g_tmp_seq = 0ULL;
 
 static void rw_init_cfg(void) {
-	g_cfg.apps_root    = RW_IPA_PROD_APPS_ROOT;
-	g_cfg.meta_root    = RW_IPA_PROD_META_ROOT;
-	g_cfg.tmp_root     = RW_IPA_PROD_TMP_ROOT;
-	g_cfg.log_path     = RW_IPA_PROD_LOG_PATH;
-	g_cfg.ldid_path    = RW_IPA_PROD_LDID_PATH;
-	g_cfg.uicache_path = RW_IPA_PROD_UICACHE;
-	g_cfg.fpdec_path   = RW_IPA_PROD_FPDEC;
-	g_cfg.disk_path    = RW_IPA_PROD_DISK_PATH;
+	g_cfg.apps_root      = RW_IPA_PROD_APPS_ROOT;
+	g_cfg.user_apps_root = RW_IPA_PROD_USER_APPS_ROOT;
+	g_cfg.meta_root      = RW_IPA_PROD_META_ROOT;
+	g_cfg.tmp_root       = RW_IPA_PROD_TMP_ROOT;
+	g_cfg.log_path       = RW_IPA_PROD_LOG_PATH;
+	g_cfg.ldid_path      = RW_IPA_PROD_LDID_PATH;
+	g_cfg.uicache_path   = RW_IPA_PROD_UICACHE;
+	g_cfg.fpdec_path     = RW_IPA_PROD_FPDEC;
+	g_cfg.disk_path      = RW_IPA_PROD_DISK_PATH;
 
 #ifdef RW_IPAINST_HOST_TEST
 	const char *v;
 	if ((v = getenv("RW_IPAINST_APPS_ROOT")) != NULL && v[0] != '\0') g_cfg.apps_root = v;
+	if ((v = getenv("RW_IPAINST_USER_APPS_ROOT")) != NULL && v[0] != '\0') g_cfg.user_apps_root = v;
+	else g_cfg.user_apps_root = g_cfg.apps_root;
 	if ((v = getenv("RW_IPAINST_META_ROOT")) != NULL && v[0] != '\0') g_cfg.meta_root = v;
 	if ((v = getenv("RW_IPAINST_TMP_ROOT")) != NULL && v[0] != '\0') g_cfg.tmp_root = v;
 	if ((v = getenv("RW_IPAINST_LOG_PATH")) != NULL && v[0] != '\0') g_cfg.log_path = v;
@@ -141,6 +152,80 @@ static void rw_chown_root(const char *path) {
 #else
 	(void)path;
 #endif
+}
+
+static void rw_resolve_installd_ugid(uid_t *uid_out, gid_t *gid_out) {
+#ifndef RW_IPAINST_HOST_TEST
+	struct passwd *pw = getpwnam("_installd");
+	if (pw != NULL) {
+		*uid_out = pw->pw_uid;
+		*gid_out = pw->pw_gid;
+		return;
+	}
+#endif
+	*uid_out = (uid_t)33;
+	*gid_out = (gid_t)33;
+}
+
+static void rw_chown_installd_tree_depth(const char *path, uid_t uid, gid_t gid, int depth) {
+#ifdef RW_IPAINST_HOST_TEST
+	(void)path;
+	(void)uid;
+	(void)gid;
+	(void)depth;
+#else
+	if (path == NULL || path[0] == '\0' || depth > 24) return;
+	struct stat st;
+	if (lstat(path, &st) != 0) return;
+	(void)lchown(path, uid, gid);
+	if (!S_ISDIR(st.st_mode)) return;
+	DIR *d = opendir(path);
+	if (d == NULL) return;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+		char child[PATH_MAX];
+		int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+		if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+		rw_chown_installd_tree_depth(child, uid, gid, depth + 1);
+	}
+	closedir(d);
+#endif
+}
+
+static bool rw_str_has_prefix(const char *s, const char *pfx) {
+	if (s == NULL || pfx == NULL) return false;
+	size_t n = strlen(pfx);
+	return strncmp(s, pfx, n) == 0;
+}
+
+static bool rw_is_path_inside_root(const char *path, const char *root) {
+	if (path == NULL || root == NULL || path[0] != '/' || root[0] != '/') return false;
+	size_t rlen = strlen(root);
+	while (rlen > 1u && root[rlen - 1u] == '/') rlen--;
+	if (strncmp(path, root, rlen) != 0 || path[rlen] != '/') return false;
+	if (strstr(path, "/../") != NULL || strstr(path, "/./") != NULL) return false;
+	size_t plen = strlen(path);
+	if (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0) return false;
+	return true;
+}
+
+static bool rw_ipa_is_protected_bundle_id(const char *bid) {
+	if (bid == NULL || bid[0] == '\0') return false;
+	return rw_ipa_ascii_casecmp(bid, "com.redwood.RedwoodIPAInstaller") ||
+	       rw_ipa_ascii_casecmp(bid, "org.coolstar.SileoStore") ||
+	       rw_ipa_ascii_casecmp(bid, "com.nx789j.switchandroid");
+}
+
+static void rw_to_uicache_path(const char *bundle_path, char *out, size_t cap) {
+	if (out == NULL || cap == 0u) return;
+	out[0] = '\0';
+	if (bundle_path == NULL) return;
+	if (rw_str_has_prefix(bundle_path, "/private/var/containers/")) {
+		(void)snprintf(out, cap, "%s", bundle_path + 8);
+	} else {
+		(void)snprintf(out, cap, "%s", bundle_path);
+	}
 }
 
 static int64_t rw_monotonic_ms(void) {
@@ -757,21 +842,28 @@ static bool rw_write_metadata_json(
     const char *version,
     const char *build_ver,
     uint64_t unpacked_size,
-    const char *source_name)
+    const char *source_name,
+    const char *install_scope,
+    const char *container_path,
+    const char *bundle_path)
 {
 	if (!rw_mkdir_p(g_cfg.meta_root)) return false;
 
 	char j_app[512], j_name[512], j_bid[512], j_ver[256], j_bld[256], j_src[512];
+	char j_scope[64], j_cont[PATH_MAX * 2], j_bpath[PATH_MAX * 2];
 	if (!rw_ipa_json_escape(app_dir_name, j_app, sizeof(j_app)) ||
 	    !rw_ipa_json_escape(display_name, j_name, sizeof(j_name)) ||
 	    !rw_ipa_json_escape(bundle_id, j_bid, sizeof(j_bid)) ||
 	    !rw_ipa_json_escape(version, j_ver, sizeof(j_ver)) ||
 	    !rw_ipa_json_escape(build_ver, j_bld, sizeof(j_bld)) ||
-	    !rw_ipa_json_escape(source_name, j_src, sizeof(j_src))) {
+	    !rw_ipa_json_escape(source_name, j_src, sizeof(j_src)) ||
+	    !rw_ipa_json_escape(install_scope ? install_scope : "user", j_scope, sizeof(j_scope)) ||
+	    !rw_ipa_json_escape(container_path ? container_path : "", j_cont, sizeof(j_cont)) ||
+	    !rw_ipa_json_escape(bundle_path ? bundle_path : "", j_bpath, sizeof(j_bpath))) {
 		return false;
 	}
 
-	char json_buf[3072];
+	char json_buf[8192];
 	int jlen = snprintf(json_buf, sizeof(json_buf),
 	    "{\n"
 	    "  \"app_dir\": \"%s\",\n"
@@ -782,12 +874,18 @@ static bool rw_write_metadata_json(
 	    "  \"unpacked_size\": %llu,\n"
 	    "  \"installed_at\": %llu,\n"
 	    "  \"source_name\": \"%s\",\n"
+	    "  \"install_scope\": \"%s\",\n"
+	    "  \"container_path\": \"%s\",\n"
+	    "  \"bundle_path\": \"%s\",\n"
 	    "  \"managed\": true\n"
 	    "}\n",
 	    j_app, j_name, j_bid, j_ver, j_bld,
 	    (unsigned long long)unpacked_size,
 	    (unsigned long long)time(NULL),
-	    j_src);
+	    j_src,
+	    j_scope,
+	    j_cont,
+	    j_bpath);
 	if (jlen <= 0 || (size_t)jlen >= sizeof(json_buf)) return false;
 
 	char tmp_path[PATH_MAX], final_path[PATH_MAX];
@@ -840,6 +938,237 @@ static bool rw_meta_extract_str(const char *json_buf, const char *key, char *out
 	}
 	out[o] = '\0';
 	return o > 0u;
+}
+
+typedef struct {
+	char app_dir[256];
+	char bundle_id[256];
+	char install_scope[32];
+	char container_path[PATH_MAX];
+	char bundle_path[PATH_MAX];
+	char meta_path[PATH_MAX];
+} rw_managed_meta_t;
+
+static bool rw_load_managed_meta_file(const char *meta_path, rw_managed_meta_t *out) {
+	memset(out, 0, sizeof(*out));
+	uint8_t *mbuf = NULL;
+	size_t mlen = 0u;
+	if (!rw_read_file_bounded(meta_path, 32768u, &mbuf, &mlen) || mbuf == NULL) return false;
+	const char *s = (const char *)mbuf;
+	(void)rw_meta_extract_str(s, "app_dir", out->app_dir, sizeof(out->app_dir));
+	(void)rw_meta_extract_str(s, "bundle_id", out->bundle_id, sizeof(out->bundle_id));
+	(void)rw_meta_extract_str(s, "install_scope", out->install_scope, sizeof(out->install_scope));
+	(void)rw_meta_extract_str(s, "container_path", out->container_path, sizeof(out->container_path));
+	(void)rw_meta_extract_str(s, "bundle_path", out->bundle_path, sizeof(out->bundle_path));
+	(void)snprintf(out->meta_path, sizeof(out->meta_path), "%s", meta_path);
+	free(mbuf);
+	return true;
+}
+
+static bool rw_find_managed_meta_by_app_or_bid(
+    const char *app_dir_name,
+    const char *bundle_id,
+    rw_managed_meta_t *out)
+{
+	if (app_dir_name != NULL && app_dir_name[0] != '\0') {
+		char meta_path[PATH_MAX];
+		int mn = snprintf(meta_path, sizeof(meta_path), "%s/%s.json", g_cfg.meta_root, app_dir_name);
+		if (mn > 0 && (size_t)mn < sizeof(meta_path) && rw_load_managed_meta_file(meta_path, out)) {
+			return true;
+		}
+	}
+	if (bundle_id == NULL || bundle_id[0] == '\0') return false;
+	DIR *d = opendir(g_cfg.meta_root);
+	if (d == NULL) return false;
+	bool found = false;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		size_t nl = strlen(de->d_name);
+		if (nl < 6u || strcmp(de->d_name + nl - 5u, ".json") != 0) continue;
+		char meta_path[PATH_MAX];
+		int mn = snprintf(meta_path, sizeof(meta_path), "%s/%s", g_cfg.meta_root, de->d_name);
+		if (mn <= 0 || (size_t)mn >= sizeof(meta_path)) continue;
+		rw_managed_meta_t cand;
+		if (rw_load_managed_meta_file(meta_path, &cand) &&
+		    cand.bundle_id[0] != '\0' &&
+		    strcmp(cand.bundle_id, bundle_id) == 0) {
+			*out = cand;
+			found = true;
+			break;
+		}
+	}
+	closedir(d);
+	return found;
+}
+
+static bool rw_acquire_user_bundle_container(const char *bundle_id, char *out_dir, size_t out_cap) {
+	if (bundle_id == NULL || bundle_id[0] == '\0' || out_dir == NULL || out_cap < 8u) return false;
+	out_dir[0] = '\0';
+
+#ifdef RW_IPAINST_HOST_TEST
+	char safe_bid[256];
+	size_t o = 0u;
+	for (size_t i = 0u; bundle_id[i] != '\0' && o + 1u < sizeof(safe_bid); i++) {
+		unsigned char c = (unsigned char)bundle_id[i];
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+			safe_bid[o++] = (char)c;
+		} else {
+			safe_bid[o++] = '_';
+		}
+	}
+	safe_bid[o] = '\0';
+	if (o == 0u || strcmp(safe_bid, ".") == 0 || strcmp(safe_bid, "..") == 0) return false;
+	int n = snprintf(out_dir, out_cap, "%s/%s", g_cfg.user_apps_root, safe_bid);
+	if (n <= 0 || (size_t)n >= out_cap) return false;
+	return rw_mkdir_p(out_dir);
+#elif defined(__APPLE__)
+	typedef char *(*rw_container_create_fn_t)(uint64_t, const char *, bool, bool, bool *, uint64_t *);
+	void *sym = dlsym(RTLD_DEFAULT, "container_create_or_lookup_path_for_current_user");
+	if (sym == NULL) {
+		rw_log_line("[MCM] dlsym container_create_or_lookup_path_for_current_user missing");
+		return false;
+	}
+	rw_container_create_fn_t fn = (rw_container_create_fn_t)sym;
+	bool existed = false;
+	uint64_t cerr = 0ULL;
+	char *path = fn(1ULL, bundle_id, true, false, &existed, &cerr);
+	if (path == NULL) {
+		rw_log_line("[MCM] create container failed for %s err=%llu", bundle_id, (unsigned long long)cerr);
+		return false;
+	}
+	bool valid = rw_str_has_prefix(path, "/private/var/containers/Bundle/Application/") ||
+	             rw_str_has_prefix(path, "/var/containers/Bundle/Application/");
+	if (!valid) {
+		rw_log_line("[MCM] unexpected container path: %s", path);
+		free(path);
+		return false;
+	}
+	if (rw_str_has_prefix(path, "/var/containers/")) {
+		int n = snprintf(out_dir, out_cap, "/private%s", path);
+		free(path);
+		return n > 0 && (size_t)n < out_cap;
+	}
+	int n = snprintf(out_dir, out_cap, "%s", path);
+	free(path);
+	return n > 0 && (size_t)n < out_cap;
+#else
+	(void)bundle_id;
+	(void)out_dir;
+	(void)out_cap;
+	return false;
+#endif
+}
+
+static bool rw_ix_uninstall_user_app(
+    const char *bundle_id,
+    const char *container_dir,
+    const char *uicache_path)
+{
+#ifdef RW_IPAINST_HOST_TEST
+	(void)bundle_id;
+	if (access(g_cfg.uicache_path, X_OK) == 0 && uicache_path != NULL && uicache_path[0] != '\0') {
+		char *ui_argv[] = { (char *)g_cfg.uicache_path, (char *)"-u", (char *)uicache_path, NULL };
+		(void)rw_spawn_and_wait(g_cfg.uicache_path, ui_argv, -1);
+	}
+	if (container_dir != NULL && container_dir[0] != '\0') {
+		return rw_rm_rf(container_dir);
+	}
+	return true;
+#elif defined(__APPLE__)
+	(void)uicache_path;
+	bool ok = false;
+	if (bundle_id != NULL && bundle_id[0] != '\0') {
+		void *h = dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_LAZY);
+		if (h == NULL) {
+			rw_log_line("[IX] dlopen InstallCoordination failed: %s", dlerror() ? dlerror() : "unknown");
+		} else {
+			Class cls = objc_getClass("IXAppInstallCoordinator");
+			if (cls != Nil) {
+				CFStringRef cf_bid = CFStringCreateWithCString(kCFAllocatorDefault, bundle_id, kCFStringEncodingUTF8);
+				if (cf_bid != NULL) {
+					SEL s_wait = sel_registerName("uninstallAppWithBundleID:requestUserConfirmation:waitForDeletion:error:");
+					SEL s_simple = sel_registerName("uninstallAppWithBundleID:error:");
+					Class meta = object_getClass((id)cls);
+					CFErrorRef cf_err = NULL;
+					if (class_respondsToSelector(meta, s_wait)) {
+						ok = ((BOOL (*)(Class, SEL, CFStringRef, BOOL, BOOL, CFErrorRef *))objc_msgSend)(
+						    cls, s_wait, cf_bid, NO, YES, &cf_err);
+					} else if (class_respondsToSelector(meta, s_simple)) {
+						ok = ((BOOL (*)(Class, SEL, CFStringRef, CFErrorRef *))objc_msgSend)(
+						    cls, s_simple, cf_bid, &cf_err);
+					}
+					if (!ok && cf_err != NULL) {
+						CFStringRef desc = CFErrorCopyDescription(cf_err);
+						if (desc != NULL) {
+							char ebuf[512];
+							if (CFStringGetCString(desc, ebuf, (CFIndex)sizeof(ebuf), kCFStringEncodingUTF8)) {
+								rw_log_line("[IX] uninstall %s failed: %s", bundle_id, ebuf);
+							}
+							CFRelease(desc);
+						}
+					}
+					CFRelease(cf_bid);
+				}
+			}
+		}
+	}
+	if (container_dir != NULL && container_dir[0] != '\0') {
+		struct stat st;
+		if (lstat(container_dir, &st) == 0) {
+			(void)rw_rm_rf(container_dir);
+		}
+		if (lstat(container_dir, &st) != 0 && errno == ENOENT) {
+			ok = true;
+		}
+	}
+	return ok;
+#else
+	(void)bundle_id;
+	(void)container_dir;
+	(void)uicache_path;
+	return false;
+#endif
+}
+
+static void rw_migrate_legacy_apps(const char *app_dir_name, const char *bundle_id) {
+	DIR *d = opendir(g_cfg.apps_root);
+	if (d == NULL) return;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (!rw_ipa_is_safe_app_name(de->d_name)) continue;
+		if (rw_ipa_is_protected_app_name(de->d_name)) continue;
+		char full_app[PATH_MAX];
+		int an = snprintf(full_app, sizeof(full_app), "%s/%s", g_cfg.apps_root, de->d_name);
+		if (an <= 0 || (size_t)an >= sizeof(full_app)) continue;
+		struct stat st;
+		if (lstat(full_app, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+
+		bool match = (app_dir_name != NULL && strcmp(de->d_name, app_dir_name) == 0);
+		if (!match && bundle_id != NULL && bundle_id[0] != '\0') {
+			char plist_path[PATH_MAX], leg_bid[256];
+			leg_bid[0] = '\0';
+			snprintf(plist_path, sizeof(plist_path), "%s/Info.plist", full_app);
+			uint8_t *pbuf = NULL;
+			size_t plen = 0u;
+			if (rw_read_file_bounded(plist_path, RW_IPA_MAX_PLIST_BYTES, &pbuf, &plen)) {
+				rw_read_app_plist_fields_buf(pbuf, plen, leg_bid, sizeof(leg_bid), NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u);
+				free(pbuf);
+			}
+			if (leg_bid[0] != '\0' && strcmp(leg_bid, bundle_id) == 0 && !rw_ipa_is_protected_bundle_id(leg_bid)) {
+				match = true;
+			}
+		}
+		if (match) {
+			if (access(g_cfg.uicache_path, X_OK) == 0) {
+				char *ui_argv[] = { (char *)g_cfg.uicache_path, (char *)"-u", full_app, NULL };
+				(void)rw_spawn_and_wait(g_cfg.uicache_path, ui_argv, -1);
+			}
+			(void)rw_rm_rf(full_app);
+			rw_log_line("[MIGRATE] removed legacy app %s", full_app);
+		}
+	}
+	closedir(d);
 }
 
 /* ---- Subcommand: inspect ---- */
@@ -907,7 +1236,16 @@ static int cmd_inspect(int argc, char **argv) {
 	snprintf(target_app, sizeof(target_app), "%s/%s", g_cfg.apps_root, info.app_dir_name);
 	struct stat tst;
 	bool exists_installed = (lstat(target_app, &tst) == 0 && S_ISDIR(tst.st_mode));
-	bool is_protected = rw_ipa_is_protected_app_name(info.app_dir_name);
+	if (!exists_installed) {
+		rw_managed_meta_t mm;
+		if (rw_find_managed_meta_by_app_or_bid(info.app_dir_name, info.bundle_id, &mm) &&
+		    mm.bundle_path[0] != '\0' &&
+		    lstat(mm.bundle_path, &tst) == 0 && S_ISDIR(tst.st_mode)) {
+			exists_installed = true;
+		}
+	}
+	bool is_protected = rw_ipa_is_protected_app_name(info.app_dir_name) ||
+	                    rw_ipa_is_protected_bundle_id(info.bundle_id);
 	bool has_space = rw_ipa_check_disk_space(g_cfg.disk_path, info.unpacked_size, &disk_free, &disk_total);
 
 	bool icon_ok = false;
@@ -1008,8 +1346,12 @@ static int cmd_install(int argc, char **argv) {
 		rw_emit_error("ERR_BAD_IPA", "IPA 包损坏、缺少 Payload/*.app 或包含非法路径");
 		return 1;
 	}
-	if (rw_ipa_is_protected_app_name(info.app_dir_name)) {
+	if (rw_ipa_is_protected_app_name(info.app_dir_name) || rw_ipa_is_protected_bundle_id(info.bundle_id)) {
 		rw_emit_error("ERR_PROTECTED_APP", "禁止覆盖受保护的系统越狱组件");
+		return 1;
+	}
+	if (info.bundle_id[0] == '\0') {
+		rw_emit_error("ERR_BAD_IPA", "安装包缺少有效的 CFBundleIdentifier");
 		return 1;
 	}
 	if (!rw_ipa_check_disk_space(g_cfg.disk_path, info.unpacked_size, &disk_free, &disk_total)) {
@@ -1081,6 +1423,18 @@ static int cmd_install(int argc, char **argv) {
 		free(pbuf);
 	}
 
+	/* Re-check authoritative bundle_id & protection after reading staged Info.plist */
+	if (info.bundle_id[0] == '\0') {
+		(void)rw_rm_rf(stage_dir);
+		rw_emit_error("ERR_BAD_IPA", "安装包缺少有效的 CFBundleIdentifier");
+		return 1;
+	}
+	if (rw_ipa_is_protected_bundle_id(info.bundle_id)) {
+		(void)rw_rm_rf(stage_dir);
+		rw_emit_error("ERR_PROTECTED_APP", "禁止覆盖受保护的系统越狱组件");
+		return 1;
+	}
+
 	/* Remove old Apple/enterprise signatures before re-signing */
 	char old_cs[PATH_MAX], old_mp[PATH_MAX];
 	snprintf(old_cs, sizeof(old_cs), "%s/_CodeSignature", staged_app);
@@ -1138,12 +1492,35 @@ static int cmd_install(int argc, char **argv) {
 		return 1;
 	}
 
-	rw_emit_progress(88, "正在写入 /var/jb/Applications...");
+	rw_emit_progress(88, "正在写入应用容器...");
+	char container_dir[PATH_MAX];
+	if (!rw_acquire_user_bundle_container(info.bundle_id, container_dir, sizeof(container_dir))) {
+		(void)rw_rm_rf(stage_dir);
+		rw_emit_error("ERR_INSTALL_FAILED", "创建应用容器失败");
+		return 1;
+	}
+
 	char target_app[PATH_MAX], backup_app[PATH_MAX];
-	snprintf(target_app, sizeof(target_app), "%s/%s", g_cfg.apps_root, info.app_dir_name);
+	snprintf(target_app, sizeof(target_app), "%s/%s", container_dir, info.app_dir_name);
 	snprintf(backup_app, sizeof(backup_app), "%s/.%s.bak.%ld",
-	    g_cfg.apps_root, info.app_dir_name, (long)getpid());
+	    container_dir, info.app_dir_name, (long)getpid());
 	(void)rw_rm_rf(backup_app);
+
+	/* Remove any prior *.app with a different directory name inside the same container */
+	DIR *cd = opendir(container_dir);
+	if (cd != NULL) {
+		struct dirent *cde;
+		while ((cde = readdir(cd)) != NULL) {
+			if (!rw_ipa_is_safe_app_name(cde->d_name)) continue;
+			if (strcmp(cde->d_name, info.app_dir_name) == 0) continue;
+			char stale_app[PATH_MAX];
+			int sn = snprintf(stale_app, sizeof(stale_app), "%s/%s", container_dir, cde->d_name);
+			if (sn > 0 && (size_t)sn < sizeof(stale_app)) {
+				(void)rw_rm_rf(stale_app);
+			}
+		}
+		closedir(cd);
+	}
 
 	bool had_existing = false;
 	struct stat tst;
@@ -1160,7 +1537,7 @@ static int cmd_install(int argc, char **argv) {
 		if (errno == EXDEV) {
 			char fs_stage[PATH_MAX];
 			snprintf(fs_stage, sizeof(fs_stage), "%s/.%s.stage.%ld",
-			    g_cfg.apps_root, info.app_dir_name, (long)getpid());
+			    container_dir, info.app_dir_name, (long)getpid());
 			(void)rw_rm_rf(fs_stage);
 			if (!rw_copy_tree_nofollow_depth(staged_app, fs_stage, 0) ||
 			    rename(fs_stage, target_app) != 0) {
@@ -1173,19 +1550,29 @@ static int cmd_install(int argc, char **argv) {
 		} else {
 			if (had_existing) (void)rename(backup_app, target_app);
 			(void)rw_rm_rf(stage_dir);
-			rw_emit_error("ERR_INSTALL_FAILED", "写入目标应用目录失败");
+			rw_emit_error("ERR_INSTALL_FAILED", "写入目标应用容器失败");
 			return 1;
 		}
 	}
 	if (had_existing) (void)rw_rm_rf(backup_app);
 	(void)rw_rm_rf(stage_dir);
 
-	rw_emit_progress(93, "正在注册桌面图标 (uicache)...");
+	uid_t inst_uid = (uid_t)33;
+	gid_t inst_gid = (gid_t)33;
+	rw_resolve_installd_ugid(&inst_uid, &inst_gid);
+	rw_chown_installd_tree_depth(target_app, inst_uid, inst_gid, 0);
+
+	/* Migrate/remove any older non-protected copy under /var/jb/Applications */
+	rw_migrate_legacy_apps(info.app_dir_name, info.bundle_id);
+
+	rw_emit_progress(93, "正在注册桌面图标...");
 	if (access(g_cfg.uicache_path, X_OK) != 0) {
 		rw_emit_error("ERR_UICACHE_FAILED", "未找到 /var/jb/usr/bin/uicache");
 		return 1;
 	}
-	char *ui_argv[] = { (char *)g_cfg.uicache_path, (char *)"-p", target_app, NULL };
+	char uicache_target[PATH_MAX];
+	rw_to_uicache_path(target_app, uicache_target, sizeof(uicache_target));
+	char *ui_argv[] = { (char *)g_cfg.uicache_path, (char *)"-p", uicache_target, NULL };
 	int ui_rc = rw_spawn_and_wait(g_cfg.uicache_path, ui_argv, -1);
 	if (ui_rc != 0) {
 		rw_emit_error("ERR_UICACHE_FAILED", "uicache 注册桌面图标失败");
@@ -1196,7 +1583,8 @@ static int cmd_install(int argc, char **argv) {
 	base_src = (base_src != NULL) ? (base_src + 1) : ipa_path;
 	(void)rw_write_metadata_json(
 	    info.app_dir_name, info.display_name, info.bundle_id,
-	    info.version, info.build_version, info.unpacked_size, base_src);
+	    info.version, info.build_version, info.unpacked_size, base_src,
+	    "user", container_dir, target_app);
 
 	if (delete_source) {
 		struct stat sst;
@@ -1206,7 +1594,7 @@ static int cmd_install(int argc, char **argv) {
 	}
 
 	rw_emit_progress(100, "安装完成");
-	rw_log_line("[OK] installed %s (%s v%s)", info.app_dir_name, info.bundle_id, info.version);
+	rw_log_line("[OK] installed(user) %s (%s v%s) -> %s", info.app_dir_name, info.bundle_id, info.version, target_app);
 
 	char j_app[512], j_name[512], j_bid[512], j_ver[256], j_path[PATH_MAX * 2];
 	(void)rw_ipa_json_escape(info.app_dir_name, j_app, sizeof(j_app));
@@ -1216,7 +1604,7 @@ static int cmd_install(int argc, char **argv) {
 	(void)rw_ipa_json_escape(target_app, j_path, sizeof(j_path));
 
 	printf("RESULT {\"ok\":true,\"app_dir\":\"%s\",\"display_name\":\"%s\","
-	       "\"bundle_id\":\"%s\",\"version\":\"%s\",\"installed_path\":\"%s\"}\n",
+	       "\"bundle_id\":\"%s\",\"version\":\"%s\",\"installed_path\":\"%s\",\"install_scope\":\"user\"}\n",
 	       j_app, j_name, j_bid, j_ver, j_path);
 	fflush(stdout);
 	return 0;
@@ -1241,6 +1629,34 @@ static int cmd_uninstall(int argc, char **argv) {
 
 	rw_elevate_root();
 
+	rw_managed_meta_t mm;
+	char meta_path[PATH_MAX];
+	snprintf(meta_path, sizeof(meta_path), "%s/%s.json", g_cfg.meta_root, app_name);
+	if (rw_load_managed_meta_file(meta_path, &mm) &&
+	    strcmp(mm.install_scope, "user") == 0 &&
+	    mm.bundle_path[0] != '\0' &&
+	    rw_is_path_inside_root(mm.bundle_path, g_cfg.user_apps_root)) {
+		if (rw_ipa_is_protected_bundle_id(mm.bundle_id)) {
+			rw_emit_error("ERR_PROTECTED_APP", "受保护的系统应用不可卸载");
+			return 1;
+		}
+		rw_emit_progress(35, "正在卸载应用与清理数据...");
+		char uicache_target[PATH_MAX];
+		rw_to_uicache_path(mm.bundle_path, uicache_target, sizeof(uicache_target));
+		if (!rw_ix_uninstall_user_app(mm.bundle_id, mm.container_path, uicache_target)) {
+			rw_emit_error("ERR_UNINSTALL_FAILED", "系统卸载应用失败");
+			return 1;
+		}
+		(void)unlink(meta_path);
+		rw_emit_progress(100, "已卸载");
+		rw_log_line("[OK] uninstalled(user) %s (%s)", app_name, mm.bundle_id);
+		char j_app[512];
+		(void)rw_ipa_json_escape(app_name, j_app, sizeof(j_app));
+		printf("RESULT {\"ok\":true,\"app_dir\":\"%s\"}\n", j_app);
+		fflush(stdout);
+		return 0;
+	}
+
 	char target_app[PATH_MAX];
 	snprintf(target_app, sizeof(target_app), "%s/%s", g_cfg.apps_root, app_name);
 	struct stat st;
@@ -1261,12 +1677,10 @@ static int cmd_uninstall(int argc, char **argv) {
 		return 1;
 	}
 
-	char meta_path[PATH_MAX];
-	snprintf(meta_path, sizeof(meta_path), "%s/%s.json", g_cfg.meta_root, app_name);
 	(void)unlink(meta_path);
 
 	rw_emit_progress(100, "已卸载");
-	rw_log_line("[OK] uninstalled %s", app_name);
+	rw_log_line("[OK] uninstalled(legacy) %s", app_name);
 
 	char j_app[512];
 	(void)rw_ipa_json_escape(app_name, j_app, sizeof(j_app));
@@ -1294,8 +1708,25 @@ static int cmd_resign(int argc, char **argv) {
 
 	rw_elevate_root();
 
+	bool is_user_scope = false;
 	char target_app[PATH_MAX];
-	snprintf(target_app, sizeof(target_app), "%s/%s", g_cfg.apps_root, app_name);
+	rw_managed_meta_t mm;
+	char meta_path[PATH_MAX];
+	snprintf(meta_path, sizeof(meta_path), "%s/%s.json", g_cfg.meta_root, app_name);
+	if (rw_load_managed_meta_file(meta_path, &mm) &&
+	    strcmp(mm.install_scope, "user") == 0 &&
+	    mm.bundle_path[0] != '\0' &&
+	    rw_is_path_inside_root(mm.bundle_path, g_cfg.user_apps_root)) {
+		if (rw_ipa_is_protected_bundle_id(mm.bundle_id)) {
+			rw_emit_error("ERR_PROTECTED_APP", "受保护的系统应用不可重签");
+			return 1;
+		}
+		snprintf(target_app, sizeof(target_app), "%s", mm.bundle_path);
+		is_user_scope = true;
+	} else {
+		snprintf(target_app, sizeof(target_app), "%s/%s", g_cfg.apps_root, app_name);
+	}
+
 	struct stat st;
 	if (lstat(target_app, &st) != 0 || !S_ISDIR(st.st_mode)) {
 		rw_emit_error("ERR_NOT_FOUND", "未找到目标应用");
@@ -1322,9 +1753,18 @@ static int cmd_resign(int argc, char **argv) {
 		return 1;
 	}
 
+	if (is_user_scope) {
+		uid_t inst_uid = (uid_t)33;
+		gid_t inst_gid = (gid_t)33;
+		rw_resolve_installd_ugid(&inst_uid, &inst_gid);
+		rw_chown_installd_tree_depth(target_app, inst_uid, inst_gid, 0);
+	}
+
 	rw_emit_progress(92, "正在刷新图标缓存...");
 	if (access(g_cfg.uicache_path, X_OK) == 0) {
-		char *ui_argv[] = { (char *)g_cfg.uicache_path, (char *)"-p", target_app, NULL };
+		char uicache_target[PATH_MAX];
+		rw_to_uicache_path(target_app, uicache_target, sizeof(uicache_target));
+		char *ui_argv[] = { (char *)g_cfg.uicache_path, (char *)"-p", uicache_target, NULL };
 		int ui_rc = rw_spawn_and_wait(g_cfg.uicache_path, ui_argv, -1);
 		if (ui_rc != 0) {
 			rw_emit_error("ERR_UICACHE_FAILED", "uicache 刷新失败");
@@ -1342,6 +1782,79 @@ static int cmd_resign(int argc, char **argv) {
 
 /* ---- Subcommand: list ---- */
 
+static bool rw_seen_bid(char seen[][256], size_t count, const char *bid) {
+	if (bid == NULL || bid[0] == '\0') return false;
+	for (size_t i = 0u; i < count; i++) {
+		if (strcmp(seen[i], bid) == 0) return true;
+	}
+	return false;
+}
+
+static void rw_emit_list_app_entry(
+    const char *app_dir_name,
+    const char *full_app,
+    const rw_managed_meta_t *mm,
+    const char *scope,
+    bool managed,
+    bool *first,
+    char seen_bids[][256],
+    size_t *seen_count,
+    size_t seen_cap)
+{
+	char display_name[256], bid[256], version[128], build[128];
+	display_name[0] = '\0';
+	bid[0] = '\0';
+	version[0] = '\0';
+	build[0] = '\0';
+
+	char plist_path[PATH_MAX];
+	snprintf(plist_path, sizeof(plist_path), "%s/Info.plist", full_app);
+	uint8_t *pbuf = NULL;
+	size_t plen = 0u;
+	if (rw_read_file_bounded(plist_path, RW_IPA_MAX_PLIST_BYTES, &pbuf, &plen)) {
+		rw_read_app_plist_fields_buf(pbuf, plen,
+		    bid, sizeof(bid), display_name, sizeof(display_name),
+		    version, sizeof(version), build, sizeof(build), NULL, 0u);
+		free(pbuf);
+	}
+	if (mm != NULL && bid[0] == '\0' && mm->bundle_id[0] != '\0') {
+		(void)snprintf(bid, sizeof(bid), "%s", mm->bundle_id);
+	}
+	if (display_name[0] == '\0') {
+		size_t dl = strlen(app_dir_name);
+		size_t stem = (dl > 4u) ? (dl - 4u) : dl;
+		if (stem >= sizeof(display_name)) stem = sizeof(display_name) - 1u;
+		memcpy(display_name, app_dir_name, stem);
+		display_name[stem] = '\0';
+	}
+
+	if (bid[0] != '\0' && *seen_count < seen_cap) {
+		(void)snprintf(seen_bids[*seen_count], sizeof(seen_bids[0]), "%s", bid);
+		(*seen_count)++;
+	}
+
+	uint64_t sz = 0ULL;
+	(void)rw_bundle_dir_size_depth(full_app, 0, &sz);
+
+	char j_app[512], j_name[512], j_bid[512], j_ver[256];
+	(void)rw_ipa_json_escape(app_dir_name, j_app, sizeof(j_app));
+	(void)rw_ipa_json_escape(display_name, j_name, sizeof(j_name));
+	(void)rw_ipa_json_escape(bid, j_bid, sizeof(j_bid));
+	(void)rw_ipa_json_escape(version, j_ver, sizeof(j_ver));
+
+	bool is_prot = rw_ipa_is_protected_app_name(app_dir_name) || rw_ipa_is_protected_bundle_id(bid);
+	printf("%s{\"app_dir\":\"%s\",\"display_name\":\"%s\","
+	       "\"bundle_id\":\"%s\",\"version\":\"%s\","
+	       "\"size_bytes\":%llu,\"managed\":%s,\"is_protected\":%s,\"install_scope\":\"%s\"}",
+	       *first ? "" : ",",
+	       j_app, j_name, j_bid, j_ver,
+	       (unsigned long long)sz,
+	       managed ? "true" : "false",
+	       is_prot ? "true" : "false",
+	       scope ? scope : "system");
+	*first = false;
+}
+
 static int cmd_list(void) {
 	uint64_t disk_free = 0ULL, disk_total = 0ULL;
 	(void)rw_ipa_check_disk_space(g_cfg.disk_path, 0ULL, &disk_free, &disk_total);
@@ -1349,8 +1862,41 @@ static int cmd_list(void) {
 	printf("RESULT {\"ok\":true,\"disk_free\":%llu,\"disk_total\":%llu,\"apps\":[",
 	       (unsigned long long)disk_free, (unsigned long long)disk_total);
 
-	DIR *d = opendir(g_cfg.apps_root);
+	static const size_t k_seen_cap = 256u;
+	char (*seen_bids)[256] = (char (*)[256])calloc(k_seen_cap, sizeof(*seen_bids));
+	size_t seen_count = 0u;
 	bool first = true;
+
+	/* 1. Managed User apps under /private/var/containers/Bundle/Application */
+	DIR *md = opendir(g_cfg.meta_root);
+	if (md != NULL) {
+		struct dirent *mde;
+		while ((mde = readdir(md)) != NULL) {
+			size_t nl = strlen(mde->d_name);
+			if (nl < 6u || strcmp(mde->d_name + nl - 5u, ".json") != 0) continue;
+			char meta_path[PATH_MAX];
+			int mn = snprintf(meta_path, sizeof(meta_path), "%s/%s", g_cfg.meta_root, mde->d_name);
+			if (mn <= 0 || (size_t)mn >= sizeof(meta_path)) continue;
+			rw_managed_meta_t mm;
+			if (!rw_load_managed_meta_file(meta_path, &mm)) continue;
+			if (strcmp(mm.install_scope, "user") != 0 || mm.bundle_path[0] == '\0') continue;
+			if (!rw_is_path_inside_root(mm.bundle_path, g_cfg.user_apps_root)) continue;
+			if (!rw_ipa_is_safe_app_name(mm.app_dir)) continue;
+
+			struct stat st;
+			if (lstat(mm.bundle_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+				/* User deleted the app from the Home Screen -> prune stale metadata */
+				(void)unlink(meta_path);
+				continue;
+			}
+			rw_emit_list_app_entry(mm.app_dir, mm.bundle_path, &mm, "user", true,
+			    &first, seen_bids, &seen_count, seen_bids ? k_seen_cap : 0u);
+		}
+		closedir(md);
+	}
+
+	/* 2. Legacy apps under /var/jb/Applications */
+	DIR *d = opendir(g_cfg.apps_root);
 	if (d != NULL) {
 		struct dirent *de;
 		while ((de = readdir(d)) != NULL) {
@@ -1363,64 +1909,31 @@ static int cmd_list(void) {
 			struct stat st;
 			if (lstat(full_app, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
 
-			char display_name[256], bid[256], version[128], build[128];
-			display_name[0] = '\0';
-			bid[0] = '\0';
-			version[0] = '\0';
-			build[0] = '\0';
-
-			char plist_path[PATH_MAX];
+			char plist_path[PATH_MAX], leg_bid[256];
+			leg_bid[0] = '\0';
 			snprintf(plist_path, sizeof(plist_path), "%s/Info.plist", full_app);
 			uint8_t *pbuf = NULL;
 			size_t plen = 0u;
 			if (rw_read_file_bounded(plist_path, RW_IPA_MAX_PLIST_BYTES, &pbuf, &plen)) {
-				rw_read_app_plist_fields_buf(pbuf, plen,
-				    bid, sizeof(bid), display_name, sizeof(display_name),
-				    version, sizeof(version), build, sizeof(build), NULL, 0u);
+				rw_read_app_plist_fields_buf(pbuf, plen, leg_bid, sizeof(leg_bid), NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u);
 				free(pbuf);
 			}
-			if (display_name[0] == '\0') {
-				size_t dl = strlen(de->d_name);
-				size_t stem = (dl > 4u) ? (dl - 4u) : dl;
-				if (stem >= sizeof(display_name)) stem = sizeof(display_name) - 1u;
-				memcpy(display_name, de->d_name, stem);
-				display_name[stem] = '\0';
-			}
+			if (seen_bids != NULL && rw_seen_bid(seen_bids, seen_count, leg_bid)) continue;
 
 			bool managed = false;
+			rw_managed_meta_t mm;
 			char meta_path[PATH_MAX];
 			snprintf(meta_path, sizeof(meta_path), "%s/%s.json", g_cfg.meta_root, de->d_name);
-			uint8_t *mbuf = NULL;
-			size_t mlen = 0u;
-			if (rw_read_file_bounded(meta_path, 32768u, &mbuf, &mlen) && mbuf != NULL) {
+			if (rw_load_managed_meta_file(meta_path, &mm)) {
 				managed = true;
-				if (bid[0] == '\0') (void)rw_meta_extract_str((const char *)mbuf, "bundle_id", bid, sizeof(bid));
-				if (version[0] == '\0') (void)rw_meta_extract_str((const char *)mbuf, "version", version, sizeof(version));
-				free(mbuf);
 			}
-
-			uint64_t sz = 0ULL;
-			(void)rw_bundle_dir_size_depth(full_app, 0, &sz);
-
-			char j_app[512], j_name[512], j_bid[512], j_ver[256];
-			(void)rw_ipa_json_escape(de->d_name, j_app, sizeof(j_app));
-			(void)rw_ipa_json_escape(display_name, j_name, sizeof(j_name));
-			(void)rw_ipa_json_escape(bid, j_bid, sizeof(j_bid));
-			(void)rw_ipa_json_escape(version, j_ver, sizeof(j_ver));
-
-			printf("%s{\"app_dir\":\"%s\",\"display_name\":\"%s\","
-			       "\"bundle_id\":\"%s\",\"version\":\"%s\","
-			       "\"size_bytes\":%llu,\"managed\":%s,\"is_protected\":%s}",
-			       first ? "" : ",",
-			       j_app, j_name, j_bid, j_ver,
-			       (unsigned long long)sz,
-			       managed ? "true" : "false",
-			       rw_ipa_is_protected_app_name(de->d_name) ? "true" : "false");
-			first = false;
+			rw_emit_list_app_entry(de->d_name, full_app, managed ? &mm : NULL, "system", managed,
+			    &first, seen_bids, &seen_count, seen_bids ? k_seen_cap : 0u);
 		}
 		closedir(d);
 	}
 
+	free(seen_bids);
 	printf("]}\n");
 	fflush(stdout);
 	return 0;

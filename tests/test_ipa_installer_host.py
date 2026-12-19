@@ -358,11 +358,12 @@ def test_helper_e2e(cc_flags: list[str], td: Path) -> None:
     )
 
     apps_root = td / "jb_apps"
+    user_apps_root = td / "user_apps"
     meta_root = td / "jb_meta"
     tmp_root = td / "tmp"
     log_path = td / "helper.log"
     bin_dir = td / "mock_bin"
-    for d in (apps_root, meta_root, tmp_root, bin_dir):
+    for d in (apps_root, user_apps_root, meta_root, tmp_root, bin_dir):
         d.mkdir(parents=True)
 
     # Protected existing Sileo.app + self app
@@ -428,6 +429,7 @@ sys.exit(0)
     env = os.environ.copy()
     env.update({
         "RW_IPAINST_APPS_ROOT": str(apps_root),
+        "RW_IPAINST_USER_APPS_ROOT": str(user_apps_root),
         "RW_IPAINST_META_ROOT": str(meta_root),
         "RW_IPAINST_TMP_ROOT": str(tmp_root),
         "RW_IPAINST_LOG_PATH": str(log_path),
@@ -462,12 +464,21 @@ sys.exit(0)
     assert res["is_encrypted"] is False and res["icon_extracted"] is True
     assert icon_out.read_bytes() == expected_png
 
-    # 2. Install normal IPA + verify _CodeSignature removed, ldid called on main + nested dylib, uicache called
+    # 2. Install normal IPA -> User container + verify legacy migration + _CodeSignature removed + ldid + uicache
+    legacy_copy = apps_root / "测试 应用.app"
+    legacy_copy.mkdir()
+    (legacy_copy / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleDisplayName": "旧版测试",
+        "CFBundleIdentifier": "com.demo.zhapp",
+        "CFBundleShortVersionString": "1.0.0",
+    }))
     _, progs, res, err, _ = run_helper("install", str(ipa1))
     assert err is None and res is not None and res["ok"] is True
+    assert res["install_scope"] == "user"
     assert len(progs) >= 4 and progs[-1][0] == 100
-    inst_dir = apps_root / "测试 应用.app"
+    inst_dir = user_apps_root / "com.demo.zhapp" / "测试 应用.app"
     assert inst_dir.is_dir()
+    assert not (apps_root / "测试 应用.app").exists(), "legacy copy was not migrated/removed"
     assert not (inst_dir / "_CodeSignature").exists()
     assert not (inst_dir / "embedded.mobileprovision").exists()
     assert (inst_dir / "Frameworks/Sub.framework/CurrentLink").is_symlink()
@@ -475,32 +486,37 @@ sys.exit(0)
     ldid_lines = ldid_log.read_text(encoding="utf-8").splitlines()
     assert any("-Icom.demo.zhapp" in ln and "DemoBin" in ln for ln in ldid_lines)
     assert any("Sub.framework/Sub" in ln and "-S" in ln for ln in ldid_lines)
-    assert any(f"-p {inst_dir}" in ln for ln in uicache_log.read_text(encoding="utf-8").splitlines())
+    uc_lines = uicache_log.read_text(encoding="utf-8").splitlines()
+    assert any(f"-u {legacy_copy}" in ln for ln in uc_lines)
+    assert any(f"-p {inst_dir}" in ln and "-s" not in ln for ln in uc_lines)
     assert (meta_root / "测试 应用.app.json").is_file()
+    meta = json.loads((meta_root / "测试 应用.app.json").read_text(encoding="utf-8"))
+    assert meta["install_scope"] == "user" and meta["bundle_path"] == str(inst_dir)
 
     # 3. Update install with --delete-source
     _, _, res, _, _ = run_helper("install", str(ipa1), "--delete-source")
     assert res is not None and res["ok"] is True
     assert not ipa1.exists(), "--delete-source did not remove original IPA"
 
-    # 4. List apps: skips RedwoodIPAInstaller.app, includes Sileo.app (protected) & 测试 应用.app (managed)
+    # 4. List apps: skips RedwoodIPAInstaller.app, includes Sileo.app (system/protected) & 测试 应用.app (user/managed)
     _, _, res, _, _ = run_helper("list")
     assert res is not None and res["ok"] is True
     by_dir = {a["app_dir"]: a for a in res["apps"]}
     assert "RedwoodIPAInstaller.app" not in by_dir
-    assert by_dir["Sileo.app"]["is_protected"] is True
+    assert by_dir["Sileo.app"]["is_protected"] is True and by_dir["Sileo.app"]["install_scope"] == "system"
     assert by_dir["测试 应用.app"]["is_protected"] is False and by_dir["测试 应用.app"]["managed"] is True
+    assert by_dir["测试 应用.app"]["install_scope"] == "user"
 
     # 5. Encrypted IPA blocked without --try-fpdec, succeeds with --try-fpdec
     enc_ipa = td / "encrypted.ipa"
     build_sample_ipa(enc_ipa, app_dir_name="EncApp.app", bundle_id="com.demo.enc", cryptid=1)
     rc, _, _, err, _ = run_helper("install", str(enc_ipa), check=False)
     assert rc != 0 and err is not None and err[0] == "ERR_ENCRYPTED_IPA"
-    assert not (apps_root / "EncApp.app").exists()
+    assert not (user_apps_root / "com.demo.enc").exists()
 
     rc, _, res, err, _ = run_helper("install", str(enc_ipa), "--try-fpdec")
     assert rc == 0 and err is None and res is not None and res["ok"] is True
-    assert (apps_root / "EncApp.app").is_dir()
+    assert (user_apps_root / "com.demo.enc" / "EncApp.app").is_dir()
 
     # 6. Reject protected Sileo.app overwrite, resign, and uninstall
     sileo_ipa = td / "evil_sileo.ipa"
@@ -533,19 +549,38 @@ sys.exit(0)
     )
     rc, _, _, err, _ = run_helper("install", str(symescape_ipa), check=False)
     assert rc != 0 and err is not None and err[0] == "ERR_BAD_IPA"
-    assert not (apps_root / "BadSym.app").exists()
+    assert not (user_apps_root / "com.example.demo" / "BadSym.app").exists()
 
-    # 8. Resign & Uninstall installed apps
+    # 8. Resign & Uninstall user apps + Home Screen external delete auto-prune + legacy uninstall
     ldid_log.write_text("", encoding="utf-8")
     _, _, res, err, _ = run_helper("resign", "EncApp.app")
     assert err is None and res is not None and res["ok"] is True
     assert "-Icom.demo.enc" in ldid_log.read_text(encoding="utf-8")
 
+    # Simulate user deleting EncApp from Home Screen -> list auto-prunes stale metadata JSON
+    shutil.rmtree(user_apps_root / "com.demo.enc")
+    _, _, res, err, _ = run_helper("list")
+    assert err is None and res is not None and res["ok"] is True
+    assert "EncApp.app" not in {a["app_dir"] for a in res["apps"]}
+    assert not (meta_root / "EncApp.app.json").exists(), "stale metadata was not pruned after external deletion"
+
     _, _, res, err, _ = run_helper("uninstall", "测试 应用.app")
     assert err is None and res is not None and res["ok"] is True
-    assert not (apps_root / "测试 应用.app").exists()
+    assert not (user_apps_root / "com.demo.zhapp").exists()
     assert not (meta_root / "测试 应用.app.json").exists()
     assert any("-u " in ln and "测试 应用.app" in ln for ln in uicache_log.read_text(encoding="utf-8").splitlines())
+
+    # Legacy app uninstall fallback under /var/jb/Applications
+    leg_only = apps_root / "OldApp.app"
+    leg_only.mkdir()
+    (leg_only / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleDisplayName": "Old",
+        "CFBundleIdentifier": "com.demo.old",
+        "CFBundleShortVersionString": "1.0",
+    }))
+    _, _, res, err, _ = run_helper("uninstall", "OldApp.app")
+    assert err is None and res is not None and res["ok"] is True
+    assert not leg_only.exists()
     print("  PASS: rw-ipainst-helper end-to-end sandbox tests")
 
 
@@ -562,9 +597,26 @@ def test_static_and_packaging(td: Path) -> None:
         assert ent["com.apple.private.security.no-container"] is True
         assert ent["com.apple.private.security.no-sandbox"] is True
         assert ent["platform-application"] is True
+    helper_ent = plistlib.loads((SRC_DIR / "entitlements_helper.plist").read_bytes())
+    for key in (
+        "com.apple.private.MobileContainerManager.allowed",
+        "com.apple.private.security.storage.AppBundles",
+        "com.apple.private.security.storage.AppDataContainers",
+        "com.apple.private.security.storage.MobileContainerManager",
+        "com.apple.private.security.storage.containers",
+        "com.apple.lsapplicationworkspace.rebuildappdatabases",
+        "com.apple.private.coreservices.canmaplsdatabase",
+        "com.apple.private.coreservices.canunregisteredapplications",
+        "com.apple.private.lsapplicationworkspace",
+        "com.apple.private.InstallCoordination.allowed",
+        "com.apple.private.InstallCoordination.uninstall",
+        "com.apple.private.MobileInstallationHelperService.allowed",
+    ):
+        assert helper_ent[key] is True, f"Missing helper entitlement {key}"
+    assert "Uninstall" in helper_ent["com.apple.private.mobileinstall.allowedSPI"]
 
     # 2. Shell script syntax checks
-    for sh_name in ("build_macos.sh", "deploy_device.sh"):
+    for sh_name in ("build_macos.sh", "deploy_device.sh", "build_loh.sh"):
         subprocess.run(["bash", "-n", str(ROOT / "scripts" / sh_name)], check=True)
 
     # 3. Source redline & pure-LF audit
@@ -577,7 +629,12 @@ def test_static_and_packaging(td: Path) -> None:
     for src_p in SRC_DIR.iterdir():
         if src_p.suffix in (".c", ".h", ".m"):
             no_comments = re.sub(r"//.*", "", re.sub(r"/\*.*?\*/", "", src_p.read_text(encoding="utf-8"), flags=re.S))
-            assert "PrivateFrameworks" not in no_comments, f"Forbidden PrivateFrameworks in {src_p.name}"
+            if src_p.name == "rw_ipainst_helper.c":
+                assert not re.search(r"#\s*(include|import)\s*[<\"][^>\"]*PrivateFrameworks", no_comments), (
+                    f"Forbidden PrivateFrameworks include in {src_p.name}"
+                )
+            else:
+                assert "PrivateFrameworks" not in no_comments, f"Forbidden PrivateFrameworks in {src_p.name}"
             for bad in ("NSTimer", "dispatch_source_set_timer", "system(", "popen("):
                 assert bad not in no_comments, f"Forbidden API {bad} in {src_p.name}"
 

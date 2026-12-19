@@ -6,7 +6,7 @@ Codename: redwood
 Architectures: iphoneos-arm64
 Components: main
 Description: NX789J iOS 26 原生 IPA 安装器软件源
-Date: Fri, 18 Dec 2026 17:16:07 +0000
+Date: Sat, 19 Dec 2026 01:56:06 +0000
 MD5Sum:
  ff9c68942311c86f77d7ec8fe8789778             1709 Packages
  26ba05387cc8f62c7a2c393697e16d8f              842 Packages.gz
